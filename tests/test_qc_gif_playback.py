@@ -264,8 +264,9 @@ def test_cache_averages_blocks_under_budget_and_keeps_brief_artefact(tmp_path):
     assert len(frames) * frames[0].nbytes <= budget
     # each cached frame is its block's mean; the one-frame bright artefact
     # (frame 13, block 3 = frames 12..15) is dimmed, not dropped
-    assert frames[3].max() == (12 + 240 + 14 + 15) // 4
-    assert frames[2].max() == (8 + 9 + 10 + 11) // 4
+    # (pairwise merges round to nearest, so within 1 of the exact mean)
+    assert abs(int(frames[3].max()) - (12 + 240 + 14 + 15) / 4) <= 1
+    assert abs(int(frames[2].max()) - (8 + 9 + 10 + 11) / 4) <= 1
     assert frames[3].max() > 4 * frames[2].max()
 
 
@@ -329,6 +330,35 @@ def test_slow_speed_after_scrub_reseeks_in_background(tmp_path):
     assert tab._gif_im.tell() == 21 and not tab._showing_cache
     tab._advance_gif()                         # then streams every frame
     assert tab._gif_index == 22 and tab._gif_im.tell() == 22
+
+
+def test_cache_tail_block_maps_last_frames(tmp_path):
+    gif = _write_artefact_gif(tmp_path / "a.gif", 11, bright=99)   # 0..10
+    frames, stride, n = build_preview_cache(gif, 64 * 3)           # room for 3
+    assert (n, stride) == (11, 4)
+    assert len(frames) == 3                                         # 0-3, 4-7, 8-10
+    assert frames[10 // stride].max() == 9                          # mean(8,9,10)
+    assert frames[0].max() == 2                                     # mean(0..3)=1.5 -> 2
+
+
+def test_1x_streams_real_frames_even_with_full_cache(tmp_path):
+    tab, clock, gif = _built_tab(tmp_path, n_frames=9)              # stride 1
+    assert tab._cache[1] == 1
+    tab._gif_animate_var.set(True)
+    tab._advance_gif()
+    assert tab._gif_index == 1 and not tab._showing_cache
+    assert tab._gif_im.tell() == 1
+
+
+def test_hide_joins_reposition_thread_and_closes_its_handle(tmp_path):
+    tab, clock, gif = _built_tab(tmp_path, budget=64 * 10)
+    tab._on_scrub(30)
+    tab._advance_gif()                                              # starts the walk
+    box = tab._seek_box
+    tab.on_tab_hidden()
+    assert not box["thread"].is_alive()
+    assert tab._seek_box is None and tab._gif_im is None
+    gif.unlink()                                                    # nothing holds it
 
 
 def test_hide_cancels_unfinished_cache_pass(tmp_path):

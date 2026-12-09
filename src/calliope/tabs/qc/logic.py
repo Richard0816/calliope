@@ -31,8 +31,8 @@ def build_preview_cache(gif_path, budget_bytes: int, stop=None, progress=None):
     """One sequential pass over a QC GIF -> frames for instant scrubbing.
 
     Returns ``(frames, stride, n_frames)``: ``frames`` is a list of uint8
-    arrays, each the MEAN of ``stride`` consecutive GIF frames, kept under
-    ``budget_bytes``. The stride starts at 1 and doubles (merging neighbour
+    arrays, each the MEAN of ``stride`` consecutive GIF frames (rounded to
+    nearest), kept within ``budget_bytes`` (give or take the last frame). The stride starts at 1 and doubles (merging neighbour
     pairs in place) whenever the list would exceed the budget, so the frame
     count never has to be known up front. Averaging rather than skipping
     means a brief artefact (a bubble, a jump) is dimmed, never dropped.
@@ -50,18 +50,18 @@ def build_preview_cache(gif_path, budget_bytes: int, stop=None, progress=None):
             k += 1
             if k < stride:
                 continue
-            frames.append((acc // stride).astype(np.uint8))
+            frames.append(((acc + stride // 2) // stride).astype(np.uint8))
             acc, k = None, 0
             if len(frames) % 2 == 0 and len(frames) * frames[0].nbytes > budget_bytes:
                 half = len(frames) // 2
                 for i in range(half):       # in place: peak stays ~1x budget
-                    frames[i] = ((frames[2 * i].astype(np.uint16) + frames[2 * i + 1]) // 2).astype(np.uint8)
+                    frames[i] = ((frames[2 * i].astype(np.uint16) + frames[2 * i + 1] + 1) // 2).astype(np.uint8)
                 del frames[half:]
                 stride *= 2
             if progress is not None and n % 64 == 0:
                 progress(n)
     if acc is not None:
-        frames.append((acc // k).astype(np.uint8))
+        frames.append(((acc + k // 2) // k).astype(np.uint8))
     return frames, stride, n
 
 

@@ -393,8 +393,9 @@ class QcTab(ctk.CTkFrame):
         # One playback tick: advance ``self._speed`` frames, re-arm the clock.
         c = self._cache
         note = ""
-        if c is not None and self._speed >= c[1]:
+        if c is not None and self._speed >= max(2, c[1]):
             # Fast: play from the cache (each cached frame = ``stride`` frames).
+            # 1x always streams real frames from the file.
             self._gif_index = (self._gif_index + self._speed) % c[2]
             self._paint_cached()
         elif self._gif_im is not None and self._gif_im.tell() == self._gif_index:
@@ -430,7 +431,7 @@ class QcTab(ctk.CTkFrame):
                 text += f" - preparing scrubber ({box.get('n', 0)} frames read)"
                 if self._speed > self.STREAM_MAX_SPEED:
                     text += f", up to {self.STREAM_MAX_SPEED}x until ready"
-        elif self._showing_cache and c[1] > 1:
+        elif self._showing_cache and c[1] > 1:  # stride 1 = real frames
             text += (f" - showing {c[1]}-frame averages "
                      f"(speeds below {c[1]}x play every frame)")
         return text
@@ -552,7 +553,8 @@ class QcTab(ctk.CTkFrame):
                 box["target"] = -1
 
         self._seek_box = box
-        threading.Thread(target=walk, name="qc-reposition", daemon=True).start()
+        box["thread"] = threading.Thread(target=walk, name="qc-reposition", daemon=True)
+        box["thread"].start()
         return False
 
     def _cancel_seek(self) -> None:
@@ -560,6 +562,9 @@ class QcTab(ctk.CTkFrame):
         self._seek_box = None
         if box is not None:
             box["stop"].set()
+            # It checks ``stop`` every frame (~3 ms), so this returns fast
+            # and the file is closed before hide/load hands the file back.
+            box["thread"].join(timeout=1.0)
             im = box.pop("im", None)
             if im is not None:
                 im.close()
