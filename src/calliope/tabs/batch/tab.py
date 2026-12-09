@@ -1473,6 +1473,9 @@ class BatchTab(ctk.CTkFrame):
         self._baseline_downsample_t = int(
             getattr(_prep, "_params", {}).get("downsample_t", 4)
             if _prep is not None else 4)
+        self._baseline_max_frames = int(
+            getattr(_prep, "_params", {}).get("max_frames", 1000) or 0
+            if _prep is not None else 1000)
         # Reset per-row attempt counters so a row retried in a prior batch
         # doesn't start this one in conservative mode.
         for _r in self._rows:
@@ -2527,6 +2530,8 @@ class BatchTab(ctk.CTkFrame):
                 prep._params["downsample_t"] = int(
                     rp.get("downsample_t", self._baseline_downsample_t)
                     or self._baseline_downsample_t)
+                prep._params["max_frames"] = getattr(
+                    self, "_baseline_max_frames", 1000)
             return
 
         scale = self._OOM_RETRY_SCALES.get(
@@ -2550,11 +2555,17 @@ class BatchTab(ctk.CTkFrame):
                                      self._baseline_downsample_t)
                               or self._baseline_downsample_t), 4)
             prep._params["downsample_t"] = base_ds * (2 * lvl)
+            # The QC block is max(downsample_t, ceil(T / max_frames)), so on
+            # a long recording only a smaller cap shrinks the QC stack.
+            base_mf = getattr(self, "_baseline_max_frames", 1000)
+            if base_mf > 0:
+                prep._params["max_frames"] = max(1, base_mf // (2 * lvl))
         if stage == "preprocess":
             self._append_log(
                 f"  [resource] conservative attempt {lvl}: "
                 f"batch_size x{scale:g}, nbins=500, GPU dF/F off, "
-                f"xcorr GPU off, qc downsample x{2 * lvl}")
+                f"xcorr GPU off, qc downsample x{2 * lvl}, "
+                f"qc max frames /{2 * lvl}")
 
     def _retry_row_conservative(self, stage: str, msg: str) -> None:
         """Re-run the current recording from scratch with a more

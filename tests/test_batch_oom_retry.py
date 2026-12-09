@@ -143,12 +143,14 @@ def test_resource_profile_conservative_then_restore():
     assert "nbins" not in det._params
     assert xc.gpu_var.get() is False
     assert prep._params["downsample_t"] == 8        # base 4 * 2*1
+    assert prep._params["max_frames"] == 500        # base 1000 / 2*1
     assert u.get_adaptive_sizer().conservative_scale == 0.5
 
     # Level 2 -> more aggressive scale + coarser downsample.
     BatchTab._apply_resource_profile(stub, _Row(2), "detection")
     assert u.get_adaptive_sizer().conservative_scale == 0.25
     assert prep._params["downsample_t"] == 16       # base 4 * 2*2
+    assert prep._params["max_frames"] == 250        # base 1000 / 2*2
 
     # Back to a normal row (level 0) -> restores baselines + scale.
     BatchTab._apply_resource_profile(stub, _Row(0), "preprocess")
@@ -156,6 +158,7 @@ def test_resource_profile_conservative_then_restore():
     assert det._settings_override == {}             # nbins override gone
     assert xc.gpu_var.get() is True
     assert prep._params["downsample_t"] == 4
+    assert prep._params["max_frames"] == 1000
     assert u.get_adaptive_sizer().conservative_scale == 1.0
 
 

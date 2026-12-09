@@ -141,10 +141,14 @@ QC_MAX_FRAMES = 1000
 
 def qc_block_size(n_frames: int, downsample_t: int = 4,
                   max_frames: Optional[int] = QC_MAX_FRAMES) -> int:
-    """Movie frames averaged into each QC-GIF frame."""
+    """Movie frames averaged into each QC-GIF frame. ``max_frames`` 0 or
+    None = no cap; a negative cap is refused rather than read as "no cap"."""
     block = max(1, int(downsample_t))
-    if max_frames:
-        block = max(block, -(-int(n_frames) // int(max_frames)))
+    cap = int(max_frames or 0)
+    if cap < 0:
+        raise ValueError(f"QC max_frames must be >= 0 (0 = no cap), got {max_frames!r}")
+    if cap:
+        block = max(block, -(-int(n_frames) // cap))
     return block
 
 
@@ -160,9 +164,10 @@ def _qc_block_means(data: np.ndarray, block: int) -> np.ndarray:
 
 
 def _qc_acc_dtype(block: int):
-    """uint32 holds a sum of up to 65,537 uint16 frames exactly (and is
-    faster to add into); bigger blocks fall back to uint64."""
-    return np.uint32 if block <= 65537 else np.uint64
+    """uint32 holds a sum of up to 65,536 uint16 frames plus the rounding
+    term (65,536 x 65,535 + 32,768 < 2**32), and is faster to add into;
+    bigger blocks fall back to uint64."""
+    return np.uint32 if block <= 65536 else np.uint64
 
 
 class _QcBlockMean:
@@ -191,8 +196,11 @@ class _QcBlockMean:
             self._flush()
 
     def _flush(self) -> None:
-        mean = ((self.acc + self.k // 2) // self.k).astype(np.uint16)
-        self.qc = _qc_put(self.qc, (self.seen - 1) // self.block, mean, self.n)
+        # In place: the only temporary is the uint16 frame handed to _qc_put.
+        self.acc += self.k // 2
+        self.acc //= self.k
+        self.qc = _qc_put(self.qc, (self.seen - 1) // self.block,
+                          self.acc.astype(np.uint16), self.n)
         self.acc[...] = 0
         self.k = 0
 

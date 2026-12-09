@@ -190,3 +190,22 @@ def test_max_frames_reaches_the_gif_through_qc_params(tmp_path):
     from PIL import Image
     with Image.open(str(res.qc_gif)) as im:
         assert im.n_frames == 10                      # ceil(57 / 6)
+
+
+def test_block_size_validates_cap():
+    assert pp.qc_block_size(100, 4, "0") == 4         # headless string 0 = no cap
+    assert pp.qc_block_size(100, 4, None) == 4
+    with pytest.raises(ValueError, match="max_frames"):
+        pp.qc_block_size(100, 4, -5)
+
+
+def test_block_mean_at_uint32_limit_does_not_wrap():
+    assert pp._qc_acc_dtype(65536) is np.uint32
+    assert pp._qc_acc_dtype(65537) is np.uint64
+    acc = pp._QcBlockMean(4, 2)
+    for _ in range(4):
+        acc.add(np.full((2, 2), 65535, np.uint16))
+    assert acc.finish((2, 2)).min() == 65535
+    # the uint32 bound itself: 65,536 frames of 65,535 plus rounding
+    total = np.uint32(65535) * np.uint32(65536)
+    assert int(total) + 32768 < 2**32
