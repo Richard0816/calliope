@@ -31,11 +31,24 @@ The movie is **streamed** straight from an open `PIL.Image` handle: only a singl
 1. `_stop_playback()` (cancel any pending tick) and `_close_gif()` (release the previous handle).
 2. If the path is missing, set status `"GIF missing."` and stop.
 3. `self._gif_im = PIL.Image.open(gif_path)`, then `_show_frame(0)` to paint the first frame immediately (so something is visible even while paused).
-4. If the **Animate** checkbox is ON, `_start_playback()`; otherwise show `"Paused (frame 1)"`.
+4. Start the background fast-review pass (`_start_cache_build`, Step 1b).
+5. If **Play** is on, `_start_playback()`; otherwise show `"Paused - frame 1/…"`.
 
 `_show_frame(index)` seeks the open handle to `index`, builds one `ImageTk.PhotoImage`, and assigns it to the label (and to `self.gif_label.image`, required so Python doesn't garbage-collect the live image). Seeks only ever advance by **one** or wrap to **0**, which keeps Pillow's palette/disposal compositing correct. The total frame count (`self._gif_n_frames`) is learned lazily the first time playback runs off the end (`EOFError`) — no eager full-clip scan, so a long GIF never blocks the UI.
 
-`_advance_gif()` shows the next frame (wrapping at the end) and re-arms via `self.after(FRAME_MS=66, ...)` (≈15 fps).
+`_advance_gif()` advances `speed` frames (wrapping at the end) and re-arms via `self.after(FRAME_MS=66, ...)` (≈15 ticks/s). At 1x that is every frame at ≈15 fps, as before.
+
+### Step 1b — Fast review: speed, scrubbing, preview cache (2026-12-08)
+
+A long QC GIF is slow to review: a typical long one has 6,250 frames (1.09 GB), which takes **6.9 min** to watch at 15 fps, and a GIF can only be decoded front to back (a seek to the last frame takes ~19 s), so a slider cannot drive the open handle.
+
+- **Preview cache.** On load a daemon thread makes one sequential pass with its own handle (`logic.build_preview_cache`) and keeps the frames as uint8 arrays under a cap of 256 MB (or a quarter of available RAM, if less). If every frame fits, every frame is kept; otherwise each kept frame is the **mean of a block of `stride` frames**, with the stride doubling (neighbour pairs merged in place) whenever the cap would be exceeded. Averaging rather than skipping means a one-frame artefact (a bubble, a jump) is dimmed, not dropped. The thread never touches Tk: it fills a dict that `_poll_cache` reads every 250 ms. While it runs the status line shows `preparing scrubber (N frames read)`.
+- **Speed** (`1x`–`64x`, a segmented button): GIF frames advanced per tick. Speeds at or above the stride play from the cache; slower speeds stream every real frame from the open handle. Before the cache is ready, speed is frame skipping on the handle, capped at 8x (each skipped frame still has to be decoded).
+- **Frame slider**: enabled once the cache is ready; dragging paints the cached frame instantly. After a scrub, full-frame playback (speed below the stride) needs the handle at the scrubbed frame, so `_reposition_stream` walks a fresh handle there in a thread while the scrubbed frame stays on screen (`seeking for full-frame playback…`).
+- The status line always says what is shown: `frame i/N - 32x - showing 8-frame averages (speeds below 8x play every frame)`.
+- A new recording frees the previous cache. Hiding the tab cancels an unfinished pass (so the file lock is still dropped) and it restarts on show; a finished cache needs no file and is kept.
+
+Measured on that 6,250-frame GIF (one desktop PC): cache pass 27 s (stride 8, 782 cached frames, 196 MB); a slider jump ≈12–14 ms; whole recording at 64x in **9.5 s** (was 6.9 min). GIF generation is unchanged, so existing `qc.gif` files work as they are.
 
 ### Step 2 — Playback scheduling + visibility hooks
 
@@ -46,9 +59,9 @@ All scheduling flows through two guarded helpers so two clocks can never run at 
 
 The levers:
 
-- **Animate toggle** (`_on_animate_toggle`): OFF → `_stop_playback()`, the current frame stays on screen; ON → resume from the open handle (or reopen from `self._gif_path` if the handle was released). It is **never a silent no-op** — with nothing loaded it shows `"Can't play - no QC movie loaded…"`.
-- **`on_tab_hidden()`**: `_stop_playback()` + `_close_gif()` (drops the OS file lock). The last frame stays visible.
-- **`on_tab_shown()`**: if Animate is ON, reopen from `self._gif_path` and resume; otherwise leave the still in place.
+- **Play/Pause button** (`_on_play_button` → `_on_animate_toggle`): Pause → `_stop_playback()`, the current frame stays on screen; Play → resume from the open handle or the cache (or reopen from `self._gif_path` if both were released). It is **never a silent no-op** — with nothing loaded it shows `"Can't play - no QC movie loaded…"`.
+- **`on_tab_hidden()`**: `_stop_playback()` + `_close_gif()` (drops the OS file lock), cancels a reposition and an unfinished cache pass. The last frame stays visible.
+- **`on_tab_shown()`**: if playing, resume from the cache or reopen from `self._gif_path`; if paused, leave the still in place (a cancelled cache pass restarts either way).
 
 History: the original design eagerly decoded **every** frame into a `list[ImageTk.PhotoImage]` and the OFF toggle sliced that list to one frame + `gc.collect()`. Re-checking Animate then had to re-read the file from disk — which silently did nothing if the file had moved/been deleted or no recording was loaded, and froze the UI while re-decoding a long clip (and `ImageTk.PhotoImage` must be built on the Tk main thread, so off-thread decoding can't fix that). Replaced with frame-at-a-time streaming 2026-05-28; regression tests live in `tests/test_qc_gif_playback.py`.
 
@@ -72,7 +85,7 @@ None — Tab 2 is read-only.
 ## 4. UI layout
 
 Two side-by-side panels inside a `CTkFrame` content host (dark theme via customtkinter):
-- **Left**: a `ttk.Label` whose `image` attribute is the current streamed frame, plus a status string (`"Playing - frame N/M"`, `"Paused (frame N)"`, or a clear error such as `"Can't play - no QC movie loaded…"`). The label stays `ttk.Label` because it hosts a Pillow `ImageTk.PhotoImage`, which `CTkLabel` cannot wrap.
+- **Left**: a Play/Pause button and a speed selector (1x–64x), a `ttk.Label` whose `image` attribute is the current frame, a frame slider, plus a status string (`"Playing - frame N/M - 4x"`, `"Paused - frame N/M …"`, or a clear error such as `"Can't play - no QC movie loaded…"`). The label stays `ttk.Label` because it hosts a Pillow `ImageTk.PhotoImage`, which `CTkLabel` cannot wrap.
 - **Right**: a `matplotlib.Figure` with the mean image, wrapped in a `FigureCanvasTkAgg` and the standard `attach_fig_toolbar` (pan/zoom + Save Figure). Matplotlib figures keep their white facecolor — "dark frame, light plots" — while the toolbar itself is dark-skinned by `restyle_matplotlib_toolbar`.
 
 The header shows `"Recording: <name>   (<Y> x <X>)"` once a result is available, and a **Reload from folder...** `CTkButton` opens a directory picker so the user can re-load an already-preprocessed recording from disk.

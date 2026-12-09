@@ -220,3 +220,134 @@ def test_hide_releases_handle_show_reopens(tmp_path):
     tab.on_tab_shown()
     assert tab._gif_im is not None                   # reopened lazily
     assert tab._gif_job is not None
+
+
+# --------------------------------------------------------------------------
+# Fast review: preview cache, speed, scrubbing (2026-12-08)
+# --------------------------------------------------------------------------
+
+import threading
+import time
+
+import numpy as np
+
+from calliope.tabs.qc.logic import build_preview_cache
+
+
+def _write_artefact_gif(path: Path, n_frames: int, bright: int = 13) -> Path:
+    """Dim frames (value = index, so Pillow cannot merge identical
+    neighbours) with ONE bright frame: a 'bubble' lasting one frame."""
+    frames = [Image.new("L", (8, 8), color=240 if i == bright else i) for i in range(n_frames)]
+    frames[0].save(str(path), save_all=True, append_images=frames[1:], duration=66, loop=0)
+    return path
+
+
+def _built_tab(tmp_path, n_frames=40, budget=None):
+    """A tab with a GIF loaded and its cache pass finished + polled in."""
+    gif = _write_artefact_gif(tmp_path / "qc.gif", n_frames)
+    tab, clock = _make_tab(animate=False)
+    tab._load_gif(gif)
+    if budget is not None:   # rebuild under a small cap to force a stride
+        tab._cancel_cache_build()
+        tab._cache = build_preview_cache(gif, budget)
+    else:
+        tab._cache_thread.join(5)
+        tab._poll_cache()
+    return tab, clock, gif
+
+
+def test_cache_averages_blocks_under_budget_and_keeps_brief_artefact(tmp_path):
+    gif = _write_artefact_gif(tmp_path / "a.gif", 40)
+    budget = 64 * 10                                   # room for 10 8x8 frames
+    frames, stride, n = build_preview_cache(gif, budget)
+    assert n == 40 and stride == 4 and len(frames) == 10
+    assert len(frames) * frames[0].nbytes <= budget
+    # each cached frame is its block's mean; the one-frame bright artefact
+    # (frame 13, block 3 = frames 12..15) is dimmed, not dropped
+    assert frames[3].max() == (12 + 240 + 14 + 15) // 4
+    assert frames[2].max() == (8 + 9 + 10 + 11) // 4
+    assert frames[3].max() > 4 * frames[2].max()
+
+
+def test_cache_keeps_every_frame_when_it_fits(tmp_path):
+    gif = _write_artefact_gif(tmp_path / "a.gif", 9)
+    frames, stride, n = build_preview_cache(gif, 10**6)
+    assert (n, stride, len(frames)) == (9, 1, 9)
+    assert [int(f.max()) for f in frames] == list(range(9))
+
+
+def test_cache_stops_when_cancelled(tmp_path):
+    gif = _write_artefact_gif(tmp_path / "a.gif", 20)
+    stop = threading.Event()
+    stop.set()
+    assert build_preview_cache(gif, 10**6, stop) is None
+
+
+def test_poll_installs_cache_and_reports_frame_count(tmp_path):
+    tab, clock, gif = _built_tab(tmp_path)
+    assert tab._cache is not None and tab._cache[2] == 40
+    assert tab._cache_box is None and tab._cache_thread is None
+    assert "frame 1/40" in tab.gif_status.get()
+
+
+def test_speed_skips_frames_while_streaming(tmp_path):
+    gif = _write_gif(tmp_path / "qc.gif", 10)
+    tab, clock = _make_tab(animate=True)
+    tab._load_gif(gif)
+    tab._on_speed("4x")
+    tab._advance_gif()                         # no cache yet: stream + skip
+    assert tab._gif_index == 4
+    assert tab._gif_im.tell() == 4
+
+
+def test_fast_speed_plays_from_cache_and_wraps(tmp_path):
+    tab, clock, gif = _built_tab(tmp_path)
+    tab._on_speed("32x")
+    tab._advance_gif()
+    assert tab._gif_index == 32 and tab._showing_cache
+    tab._advance_gif()
+    assert tab._gif_index == (64 % 40)
+
+
+def test_scrub_jumps_instantly_and_shows_stride(tmp_path):
+    tab, clock, gif = _built_tab(tmp_path, budget=64 * 10)     # stride 4
+    tab._on_scrub(13.2)
+    assert tab._gif_index == 13 and tab._showing_cache
+    status = tab.gif_status.get()
+    assert "frame 14/40" in status and "4-frame averages" in status
+
+
+def test_slow_speed_after_scrub_reseeks_in_background(tmp_path):
+    tab, clock, gif = _built_tab(tmp_path, budget=64 * 10)     # stride 4
+    tab._on_scrub(21)
+    tab._advance_gif()                         # 1x < stride: needs real frames
+    assert "seeking" in tab.gif_status.get()
+    deadline = time.time() + 5
+    while "im" not in tab._seek_box and time.time() < deadline:
+        time.sleep(0.01)
+    tab._advance_gif()                         # handle landed at 21
+    assert tab._gif_im.tell() == 21 and not tab._showing_cache
+    tab._advance_gif()                         # then streams every frame
+    assert tab._gif_index == 22 and tab._gif_im.tell() == 22
+
+
+def test_hide_cancels_unfinished_cache_pass(tmp_path):
+    gif = _write_artefact_gif(tmp_path / "qc.gif", 40)
+    tab, clock = _make_tab(animate=True)
+    tab._load_gif(gif)
+    tab.on_tab_hidden()
+    assert tab._cache_box is None and tab._cache_thread is None
+    assert tab._gif_im is None
+    gif.unlink()                               # no handle left open on it
+
+
+def test_finished_cache_plays_after_hide_without_the_file(tmp_path):
+    tab, clock, gif = _built_tab(tmp_path)
+    tab.on_tab_hidden()
+    gif.unlink()
+    tab._gif_animate_var.set(True)
+    tab._on_speed("8x")
+    tab._on_animate_toggle()
+    assert tab._gif_job is not None
+    tab._advance_gif()
+    assert tab._gif_index == 8

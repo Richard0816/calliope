@@ -115,7 +115,7 @@ Whether scratch and output share a physical drive (detected via `os.stat(...).st
 
 ## Tab 2 — QC Preview
 
-**What it does.** Pure visualization. Plays the GIF from Tab 1 next to the mean image. An **Animate** checkbox pauses/resumes playback; the movie is streamed one frame at a time, so pausing and resuming are instant and never re-read the file.
+**What it does.** Pure visualization. Plays the GIF from Tab 1 next to the mean image. **Play/Pause**, a **Speed** selector (1x–64x) and a **frame slider** make review fast: a few seconds after loading (one background pass over the GIF, ~30 s for a 1 GB GIF) the slider jumps to any frame and 64x shows a whole recording in about 10 s. High speeds and the slider show averages of a few consecutive frames when the GIF is too long to hold every frame (the status line says how many, e.g. "8-frame averages"); 1x still plays every frame.
 
 **Why it matters.** This is where you catch:
 
@@ -332,7 +332,7 @@ Most tabs hide their fine-tuning behind an **Advanced...** button (a modal form 
 |---|---|---|
 | **0 — Batch** | `Edit params…` (per row) / `Apply settings to selected` — the *same* dialog, over a union of every stage's `PARAM_SPEC` | Override any stage knob per queued recording (stored as deltas). A few batch-only keys: `gcamp_variant`/`gcamp_tau_custom`, `dff_baseline_mode`, `cutoff_hz`, `export_nwb`. See each stage tab for the knob meanings. |
 | **1 — Preprocess** | Advanced... (5 knobs) | **QC GIF only** — `downsample_t`, `max_size_px`, `playback_fps`, `clip_low/high`. Tune preview readability; *nothing* downstream (shifted TIFF, mean, dF/F) is affected. |
-| **2 — QC Preview** | none | Read-only viewer. `Animate` and `Reload from folder…` are presentation-only; the real knobs are on Tab 1. |
+| **2 — QC Preview** | none | Read-only viewer. `Play/Pause`, `Speed`, the frame slider and `Reload from folder…` are presentation-only; the real knobs are on Tab 1. |
 | **3 — Suite2p** | Advanced... (27-knob `PARAM_SPEC`) **+** `Edit suite2p settings…` (raw-settings escape hatch) | Detection sensitivity (`threshold_scaling` ↓ = more ROIs), Cellpose/Cellpose-SAM thresholds, ROI merge overlap, dF/F (`neuropil_coef`, baseline `perc`/`win_sec`, `fps_override`, which also sets suite2p's `fs`), pixel-scale, GPU, z-drift QC on/off, and `keep_registration_cache` for cheap re-detects. The escape hatch forwards arbitrary suite2p `settings` (registration block size, nonrigid, …) for a session. |
 | **4 — Low-pass** | Advanced... (5 knobs) — cutoff itself is the live slider | `filter_order` (Butterworth roll-off vs lag), `sg_win_ms` (SG derivative window — the most impactful: wide = smoother/fused, narrow = crisp/noisy), `sg_poly`, and the slider bounds `cutoff_min/max`. |
 | **5 — Event detection** | Advanced... (32-knob `PARAM_SPEC`, grouped) | The deepest dialog. Per-ROI hysteresis (`z_enter/z_exit/min_sep_s`) + onset refinement (`min_rise_dff/onset_backtrack_s`: rise-foot backtrack and an off-by-default absolute-dF/F rise floor), back-to-back merging and event classes (`merge_gap_s`, `seizure_min_duration_s`, `population_fraction`), within-event timing (`timing_method`, `timing_cutoff_hz`), onset-density binning/smoothing, peak-prominence (`auto_min_prominence` drives the floor from the per-recording circular-shift null p99), baseline/noise, event boundaries (`max_event_duration_s`, watershed split), and an off-by-default Gaussian-fit boundary. |

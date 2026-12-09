@@ -3,9 +3,10 @@
 What the user sees
 ------------------
 Two side-by-side panels: an animated GIF of the shifted movie on the
-left, and the per-pixel mean image on the right. There's a checkbox
-to pause/resume the animation and a "Reload from folder..." button to
-re-load an already-preprocessed recording from disk.
+left, and the per-pixel mean image on the right. Under the movie: a
+Play/Pause button, a speed selector (1x-64x) and a frame slider for
+scrubbing; a "Reload from folder..." button re-loads an
+already-preprocessed recording from disk.
 
 How this tab is driven
 ----------------------
@@ -31,6 +32,22 @@ buffer), resuming never re-reads the file, and there is no bulk decode
 to freeze the UI. The ``on_tab_hidden`` hook closes the file handle to
 drop the OS file lock; ``on_tab_shown`` reopens it lazily.
 
+Fast review (speed + scrubbing)
+-------------------------------
+A long QC GIF (thousands of frames, ~1 GB) takes minutes to watch at
+15 fps, and a GIF can only be decoded front to back, so a slider cannot
+seek the open handle. On load a daemon thread therefore makes ONE
+sequential pass with its own handle (``logic.build_preview_cache``) and
+keeps the frames in RAM under a cap (256 MB or a quarter of free RAM):
+every frame if it fits, else the mean of each block of ``stride`` frames
+(averaged, not skipped, so a brief bubble is dimmed rather than lost).
+Once that cache is ready the slider is enabled and any speed at or above
+the stride plays from it. Slower speeds keep streaming every real frame
+from the handle; after a scrub, a second thread walks a fresh handle to
+the scrubbed frame first. Neither thread touches Tk: they fill a dict
+that the Tk thread polls. An unfinished pass is cancelled on tab-hide
+(so the file lock is still dropped); a finished cache needs no file.
+
 Class layout
 ------------
 ``QcTab(ctk.CTkFrame)``
@@ -45,11 +62,17 @@ Class layout
         _reload_from_folder    "Reload..." button handler.
         on_tab_hidden /        stop the clock + release / reopen the
         on_tab_shown           file handle as the user navigates tabs.
+        _start_cache_build /   fast-review cache: background pass + poll.
+        _poll_cache
+        _on_speed / _on_scrub  speed selector and frame slider.
+        _reposition_stream     background re-seek for full-frame playback
+                               after a scrub.
 """
 
 from __future__ import annotations
 
 import queue
+import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -79,6 +102,25 @@ class QcTab(ctk.CTkFrame):
 
     # Inter-frame delay in milliseconds. 66 ms ≈ 15 fps.
     FRAME_MS = 66
+    # Speeds offered: GIF frames advanced per tick.
+    SPEEDS = (1, 2, 4, 8, 16, 32, 64)
+    # Before the cache is ready, speed = frame skipping on the open handle,
+    # and every skipped frame must still be decoded (~3 ms each): cap it.
+    STREAM_MAX_SPEED = 8
+    CACHE_POLL_MS = 250
+
+    # Fast-review state. Class-level defaults so a partly built tab (the
+    # playback tests build one with __new__) still has every attribute.
+    _speed = 1
+    _cache = None             # (frames, stride, n_frames) once built
+    _cache_box = None         # dict the builder thread fills
+    _cache_stop = None        # threading.Event that cancels the build
+    _cache_thread = None
+    _cache_poll_job = None
+    _seek_box = None          # dict the reposition thread fills
+    _showing_cache = False    # last painted frame came from the cache
+    _play_btn = None
+    _slider = None
 
     def __init__(self, master, state: AppState) -> None:
         super().__init__(master, fg_color="transparent")
@@ -157,16 +199,24 @@ class QcTab(ctk.CTkFrame):
         # neither touches the disk.
         toggle_row = ctk.CTkFrame(gif_frame, fg_color="transparent")
         toggle_row.pack(anchor="w", padx=6, pady=(4, 4))
-        ctk.CTkCheckBox(
-            toggle_row,
-            text="Animate (uncheck to pause playback)",
-            variable=self._gif_animate_var,
-            command=self._on_animate_toggle,
-        ).pack(side="left")
+        self._play_btn = ctk.CTkButton(toggle_row, text="Pause", width=70,
+                                       command=self._on_play_button)
+        self._play_btn.pack(side="left")
+        ctk.CTkLabel(toggle_row, text="Speed").pack(side="left", padx=(12, 4))
+        speed = ctk.CTkSegmentedButton(
+            toggle_row, values=[f"{v}x" for v in self.SPEEDS],
+            command=self._on_speed)
+        speed.set(f"{self._speed}x")
+        speed.pack(side="left")
         # gif_label holds a Pillow ImageTk.PhotoImage -- keep ttk.Label.
         # CTkLabel only accepts CTkImage which can't wrap a Tk PhotoImage.
         self.gif_label = ttk.Label(gif_frame, anchor="center")
         self.gif_label.pack(fill="both", expand=True, padx=6)
+        # Frame slider: enabled once the background cache pass finishes.
+        self._slider = ctk.CTkSlider(gif_frame, from_=0, to=1,
+                                     command=self._on_scrub, state="disabled")
+        self._slider.set(0)
+        self._slider.pack(fill="x", padx=6, pady=(4, 0))
         self.gif_status = tk.StringVar(value="")
         ctk.CTkLabel(gif_frame, textvariable=self.gif_status).pack(
             anchor="w", padx=6, pady=(4, 6))
@@ -250,9 +300,16 @@ class QcTab(ctk.CTkFrame):
         """
         self._stop_playback()
         self._close_gif()
+        self._cancel_seek()
+        self._cancel_cache_build()
+        self._cache = None              # free the previous recording's frames
+        if self._slider is not None:
+            self._slider.configure(state="disabled")
+            self._slider.set(0)
         self._gif_index = 0
         self._gif_n_frames = 0
         self._gif_path = gif_path
+        self._sync_play_button()
 
         if not gif_path.exists():
             self.gif_status.set("GIF missing.")
@@ -271,10 +328,11 @@ class QcTab(ctk.CTkFrame):
             self._close_gif()
             return
 
+        self._start_cache_build(gif_path)
         if self._gif_animate_var.get():
             self._start_playback()
         else:
-            self.gif_status.set("Paused (frame 1)")
+            self.gif_status.set("Paused - " + self._frame_text())
 
     def _close_gif(self) -> None:
         """Release the open Pillow handle so the OS file lock is dropped.
@@ -286,7 +344,7 @@ class QcTab(ctk.CTkFrame):
                 pass
             self._gif_im = None
 
-    def _show_frame(self, index: int) -> bool:
+    def _show_frame(self, index: int, paint: bool = True) -> bool:
         """Seek to ``index`` and paint it into the label.
 
         Seeks only ever advance by one or wrap to 0, so Pillow composites
@@ -311,12 +369,19 @@ class QcTab(ctk.CTkFrame):
         except OSError as e:
             self.gif_status.set(f"GIF decode error: {e}")
             return False
+        self._gif_index = index
+        if not paint:
+            return True
+        self._showing_cache = False
+        return self._paint(self._gif_im.copy())
+
+    def _paint(self, frame: Image.Image) -> bool:
+        """Put one PIL frame on the label."""
         try:
-            photo = ImageTk.PhotoImage(self._gif_im.copy())
+            photo = ImageTk.PhotoImage(frame)
         except Exception as e:
             self.gif_status.set(f"GIF render error: {e}")
             return False
-        self._gif_index = index
         self._gif_photo = photo
         self.gif_label.configure(image=photo)
         # The .image assignment is required so Python doesn't garbage-
@@ -325,25 +390,189 @@ class QcTab(ctk.CTkFrame):
         return True
 
     def _advance_gif(self) -> None:
-        # One playback tick: show the next frame and re-arm the clock.
-        if self._gif_im is None:
+        # One playback tick: advance ``self._speed`` frames, re-arm the clock.
+        c = self._cache
+        note = ""
+        if c is not None and self._speed >= c[1]:
+            # Fast: play from the cache (each cached frame = ``stride`` frames).
+            self._gif_index = (self._gif_index + self._speed) % c[2]
+            self._paint_cached()
+        elif self._gif_im is not None and self._gif_im.tell() == self._gif_index:
+            # Stream real frames from the open handle; skipped frames are
+            # decoded but not painted.
+            step = self._speed if c is not None else min(self._speed, self.STREAM_MAX_SPEED)
+            for _ in range(step - 1):
+                self._show_frame(self._gif_index + 1, paint=False)
+            self._show_frame(self._gif_index + 1)
+        elif c is not None and self._gif_path is not None:
+            # Slow speed after a scrub: the handle is elsewhere. Hold the
+            # scrubbed frame while a thread walks a fresh handle there.
+            if not self._reposition_stream():
+                note = " - seeking for full-frame playback..."
+        else:
             self._gif_job = None
             return
-        self._show_frame(self._gif_index + 1)
-        total = self._gif_n_frames or "?"
-        self.gif_status.set(f"Playing - frame {self._gif_index + 1}/{total}")
+        self.gif_status.set("Playing - " + self._frame_text() + note)
+        if self._slider is not None and c is not None:
+            self._slider.set(self._gif_index)
         self._gif_job = self.after(self.FRAME_MS, self._advance_gif)
+
+    # -- Fast review: speed, scrubbing, background cache -------------------
+
+    def _frame_text(self) -> str:
+        """``frame i/N - 4x`` plus what the viewer is showing."""
+        c = self._cache
+        total = c[2] if c is not None else (self._gif_n_frames or "?")
+        text = f"frame {self._gif_index + 1}/{total} - {self._speed}x"
+        if c is None:
+            box = self._cache_box
+            if box is not None:
+                text += f" - preparing scrubber ({box.get('n', 0)} frames read)"
+                if self._speed > self.STREAM_MAX_SPEED:
+                    text += f", up to {self.STREAM_MAX_SPEED}x until ready"
+        elif self._showing_cache and c[1] > 1:
+            text += (f" - showing {c[1]}-frame averages "
+                     f"(speeds below {c[1]}x play every frame)")
+        return text
+
+    def _paint_cached(self) -> None:
+        frames, stride, _ = self._cache
+        self._showing_cache = True
+        self._paint(Image.fromarray(frames[min(self._gif_index // stride, len(frames) - 1)]))
+
+    def _on_play_button(self) -> None:
+        self._gif_animate_var.set(not self._gif_animate_var.get())
+        self._on_animate_toggle()
+
+    def _sync_play_button(self) -> None:
+        if self._play_btn is not None:
+            self._play_btn.configure(text="Pause" if self._gif_animate_var.get() else "Play")
+
+    def _on_speed(self, value) -> None:
+        self._speed = int(str(value).rstrip("x"))
+        if self._gif_job is None and (self._gif_im is not None or self._cache is not None):
+            self.gif_status.set("Paused - " + self._frame_text())
+
+    def _on_scrub(self, value) -> None:
+        """Slider moved: jump to that frame (from the cache, instantly)."""
+        if self._cache is None:
+            return
+        self._gif_index = int(round(float(value))) % self._cache[2]
+        self._paint_cached()
+        state = "Playing - " if self._gif_job is not None else "Paused - "
+        self.gif_status.set(state + self._frame_text())
+
+    def _start_cache_build(self, gif_path: Path) -> None:
+        """One background pass over the GIF -> ``self._cache`` (see the
+        module docstring). The thread only fills ``box``; ``_poll_cache``
+        picks it up on the Tk thread."""
+        self._cancel_cache_build()
+        box: dict = {"n": 0}
+        stop = threading.Event()
+
+        def run() -> None:
+            try:
+                box["result"] = preprocessing.build_preview_cache(
+                    gif_path, preprocessing.preview_budget_bytes(), stop,
+                    lambda n: box.__setitem__("n", n))
+            except Exception as e:  # noqa: BLE001 - reported in the status line
+                box["error"] = str(e)
+
+        thread = threading.Thread(target=run, name="qc-preview-cache", daemon=True)
+        self._cache_box, self._cache_stop, self._cache_thread = box, stop, thread
+        thread.start()
+        self._cache_poll_job = self.after(self.CACHE_POLL_MS, self._poll_cache)
+
+    def _poll_cache(self) -> None:
+        self._cache_poll_job = None
+        box = self._cache_box
+        if box is None:
+            return
+        if "result" not in box and "error" not in box:
+            if self._gif_job is None:
+                self.gif_status.set("Paused - " + self._frame_text())
+            self._cache_poll_job = self.after(self.CACHE_POLL_MS, self._poll_cache)
+            return
+        self._cache_box = self._cache_stop = self._cache_thread = None
+        if "error" in box or box["result"] is None:
+            self.gif_status.set("Scrubber unavailable: " + box.get("error", "cancelled")
+                                + " (playback still works)")
+            return
+        self._cache = box["result"]
+        n = self._cache[2]
+        if self._slider is not None:
+            self._slider.configure(from_=0, to=max(1, n - 1),
+                                   number_of_steps=max(1, n - 1), state="normal")
+            self._slider.set(self._gif_index)
+        if self._gif_job is None:
+            self.gif_status.set("Paused - " + self._frame_text())
+
+    def _cancel_cache_build(self) -> None:
+        if self._cache_stop is not None:
+            self._cache_stop.set()
+        if self._cache_thread is not None:
+            self._cache_thread.join(timeout=1.0)   # it checks ``stop`` every frame
+        if self._cache_poll_job is not None:
+            self.after_cancel(self._cache_poll_job)
+        self._cache_box = self._cache_stop = self._cache_thread = None
+        self._cache_poll_job = None
+
+    def _reposition_stream(self) -> bool:
+        """Get an open handle at ``self._gif_index`` for full-frame playback.
+
+        A GIF only seeks forward frame by frame, so after a scrub a thread
+        opens a fresh handle and walks it to the target. Returns ``True``
+        once the handle is in place (and paints that frame)."""
+        target = self._gif_index
+        box = self._seek_box
+        if box is not None and box["target"] == target:
+            if "im" not in box:
+                return False
+            self._seek_box = None
+            self._close_gif()
+            self._gif_im = box["im"]
+            self._show_frame(target)
+            return True
+        self._cancel_seek()
+        box = {"target": target, "stop": threading.Event()}
+        path = self._gif_path
+
+        def walk() -> None:
+            try:
+                im = Image.open(str(path))
+                for i in range(1, target + 1):
+                    if box["stop"].is_set():
+                        im.close()
+                        return
+                    im.seek(i)
+                box["im"] = im
+                if box["stop"].is_set():
+                    im.close()
+            except Exception:  # noqa: BLE001 - fall back to the cache
+                box["target"] = -1
+
+        self._seek_box = box
+        threading.Thread(target=walk, name="qc-reposition", daemon=True).start()
+        return False
+
+    def _cancel_seek(self) -> None:
+        box = self._seek_box
+        self._seek_box = None
+        if box is not None:
+            box["stop"].set()
+            im = box.pop("im", None)
+            if im is not None:
+                im.close()
 
     # -- Playback scheduling + toggle + tab visibility hooks ---------------
 
     def _start_playback(self) -> None:
         """Arm the frame clock. Idempotent -- cancels any pending tick
         first, so on_tab_shown + a toggle can never spawn two loops."""
-        if self._gif_im is None:
+        if self._gif_im is None and self._cache is None:
             return
         self._stop_playback()
-        total = self._gif_n_frames or "?"
-        self.gif_status.set(f"Playing - frame {self._gif_index + 1}/{total}")
+        self.gif_status.set("Playing - " + self._frame_text())
         self._gif_job = self.after(self.FRAME_MS, self._advance_gif)
 
     def _stop_playback(self) -> None:
@@ -362,8 +591,9 @@ class QcTab(ctk.CTkFrame):
         Never a silent no-op: every branch either plays or says why it
         can't.
         """
+        self._sync_play_button()
         if self._gif_animate_var.get():
-            if self._gif_im is not None:
+            if self._gif_im is not None or self._cache is not None:
                 self._start_playback()
             elif self._gif_path is not None and self._gif_path.exists():
                 self._load_gif(self._gif_path)
@@ -374,7 +604,7 @@ class QcTab(ctk.CTkFrame):
                     "recording first.")
         else:
             self._stop_playback()
-            self.gif_status.set(f"Paused (frame {self._gif_index + 1})")
+            self.gif_status.set("Paused - " + self._frame_text())
 
     def on_tab_hidden(self) -> None:
         """Called by ``PipelineApp`` when the user switches off this tab.
@@ -384,17 +614,26 @@ class QcTab(ctk.CTkFrame):
         """
         self._stop_playback()
         self._close_gif()
+        self._cancel_seek()
+        # An unfinished cache pass holds the file open: cancel it (it
+        # restarts on show). A finished cache needs no file, so keep it.
+        self._cancel_cache_build()
 
     def on_tab_shown(self) -> None:
         """Called when the user switches back to this tab.
 
-        Honours the ``Animate`` toggle: if it's off, leave the still in
-        place; if it's on, reopen the GIF from ``self._gif_path`` and
-        resume playback.
+        Honours Play/Pause: if paused, leave the still in place (but resume
+        a cancelled scrubber pass); if playing, resume from the cache or
+        reopen the GIF from ``self._gif_path``.
         """
+        have_file = self._gif_path is not None and self._gif_path.exists()
         if not self._gif_animate_var.get():
+            if self._cache is None and self._cache_box is None and have_file:
+                self._start_cache_build(self._gif_path)
             return
-        if self._gif_im is not None:
+        if self._gif_im is not None and self._cache is None and self._cache_box is None:
+            self._start_cache_build(self._gif_path)
+        if self._gif_im is not None or self._cache is not None:
             self._start_playback()
         elif self._gif_path is not None and self._gif_path.exists():
             self._load_gif(self._gif_path)
