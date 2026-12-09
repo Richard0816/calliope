@@ -361,6 +361,47 @@ def test_hide_joins_reposition_thread_and_closes_its_handle(tmp_path):
     gif.unlink()                                                    # nothing holds it
 
 
+def test_reseek_failure_falls_back_to_cache_instead_of_waiting(tmp_path):
+    tab, clock, gif = _built_tab(tmp_path, budget=64 * 10)     # stride 4
+    tab._close_gif()
+    gif.unlink()                               # file gone after the cache pass
+    tab._on_scrub(21)
+    tab._advance_gif()                         # 1x: tries to re-seek
+    tab._seek_box["thread"].join(5)
+    tab._advance_gif()                         # sees the error
+    tab._advance_gif()                         # then plays cached frames
+    assert tab._stream_failed and tab._seek_box is None
+    assert "file unavailable, showing 4-frame averages" in tab.gif_status.get()
+    assert "play every frame" not in tab.gif_status.get()
+    assert tab._gif_index == 25
+
+
+def test_cancel_wins_race_with_late_handover(tmp_path):
+    """A walk finishing after a cancel must close its own handle."""
+    tab, clock, gif = _built_tab(tmp_path, budget=64 * 10)
+    tab._on_scrub(30)
+    release = threading.Event()
+    real_open = Image.open
+
+    def slow_open(*a, **k):
+        release.wait(5)
+        return real_open(*a, **k)
+
+    import calliope.tabs.qc.tab as qctab
+    qctab.Image.open = slow_open
+    try:
+        tab._advance_gif()                      # walk blocks inside open()
+        box = tab._seek_box
+        tab._cancel_seek()                      # join times out? keep it short
+    finally:
+        release.set()
+        box["thread"].join(5)
+        qctab.Image.open = real_open
+    assert "im" not in box                      # nothing handed over
+    tab._close_gif()                            # the tab's own playback handle
+    gif.unlink()                                # and the walk holds nothing
+
+
 def test_hide_cancels_unfinished_cache_pass(tmp_path):
     gif = _write_artefact_gif(tmp_path / "qc.gif", 40)
     tab, clock = _make_tab(animate=True)

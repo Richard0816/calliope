@@ -118,6 +118,7 @@ class QcTab(ctk.CTkFrame):
     _cache_thread = None
     _cache_poll_job = None
     _seek_box = None          # dict the reposition thread fills
+    _stream_failed = False    # a re-seek failed: play cached frames only
     _showing_cache = False    # last painted frame came from the cache
     _play_btn = None
     _slider = None
@@ -309,6 +310,7 @@ class QcTab(ctk.CTkFrame):
         self._gif_index = 0
         self._gif_n_frames = 0
         self._gif_path = gif_path
+        self._stream_failed = False
         self._sync_play_button()
 
         if not gif_path.exists():
@@ -405,11 +407,16 @@ class QcTab(ctk.CTkFrame):
             for _ in range(step - 1):
                 self._show_frame(self._gif_index + 1, paint=False)
             self._show_frame(self._gif_index + 1)
-        elif c is not None and self._gif_path is not None:
+        elif c is not None and self._gif_path is not None and not self._stream_failed:
             # Slow speed after a scrub: the handle is elsewhere. Hold the
             # scrubbed frame while a thread walks a fresh handle there.
             if not self._reposition_stream():
                 note = " - seeking for full-frame playback..."
+        elif c is not None:
+            # The file could not be re-read (moved or deleted): keep going
+            # on the cached frames rather than waiting forever.
+            self._gif_index = (self._gif_index + max(self._speed, c[1])) % c[2]
+            self._paint_cached()
         else:
             self._gif_job = None
             return
@@ -431,6 +438,8 @@ class QcTab(ctk.CTkFrame):
                 text += f" - preparing scrubber ({box.get('n', 0)} frames read)"
                 if self._speed > self.STREAM_MAX_SPEED:
                     text += f", up to {self.STREAM_MAX_SPEED}x until ready"
+        elif self._stream_failed:
+            text += f" - file unavailable, showing {c[1]}-frame averages"
         elif self._showing_cache and c[1] > 1:  # stride 1 = real frames
             text += (f" - showing {c[1]}-frame averages "
                      f"(speeds below {c[1]}x play every frame)")
@@ -527,6 +536,10 @@ class QcTab(ctk.CTkFrame):
         target = self._gif_index
         box = self._seek_box
         if box is not None and box["target"] == target:
+            if "error" in box:
+                self._seek_box = None
+                self._stream_failed = True     # sticky until the next load
+                return False
             if "im" not in box:
                 return False
             self._seek_box = None
@@ -535,22 +548,28 @@ class QcTab(ctk.CTkFrame):
             self._show_frame(target)
             return True
         self._cancel_seek()
-        box = {"target": target, "stop": threading.Event()}
+        # ``lock`` makes "hand the handle over" and "cancel" atomic, so a
+        # walk that outlives a timed-out cancel closes its own handle.
+        box = {"target": target, "stop": threading.Event(), "lock": threading.Lock()}
         path = self._gif_path
 
         def walk() -> None:
+            im = None
             try:
                 im = Image.open(str(path))
                 for i in range(1, target + 1):
                     if box["stop"].is_set():
-                        im.close()
-                        return
+                        break
                     im.seek(i)
-                box["im"] = im
-                if box["stop"].is_set():
+                else:
+                    with box["lock"]:
+                        if not box["stop"].is_set():
+                            box["im"], im = im, None   # handed over
+            except Exception as e:  # noqa: BLE001 - reported via the status line
+                box["error"] = str(e)
+            finally:
+                if im is not None:
                     im.close()
-            except Exception:  # noqa: BLE001 - fall back to the cache
-                box["target"] = -1
 
         self._seek_box = box
         box["thread"] = threading.Thread(target=walk, name="qc-reposition", daemon=True)
@@ -561,11 +580,12 @@ class QcTab(ctk.CTkFrame):
         box = self._seek_box
         self._seek_box = None
         if box is not None:
-            box["stop"].set()
+            with box["lock"]:
+                box["stop"].set()
+                im = box.pop("im", None)
             # It checks ``stop`` every frame (~3 ms), so this returns fast
             # and the file is closed before hide/load hands the file back.
             box["thread"].join(timeout=1.0)
-            im = box.pop("im", None)
             if im is not None:
                 im.close()
 
