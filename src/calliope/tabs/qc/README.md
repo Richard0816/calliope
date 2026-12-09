@@ -48,7 +48,9 @@ A long QC GIF is slow to review: a typical long one has 6,250 frames (1.09 GB), 
 - The status line always says what is shown: `frame i/N - 32x - showing 8-frame averages (speeds below 8x play every frame)`.
 - A new recording frees the previous cache. Hiding the tab cancels an unfinished pass (so the file lock is still dropped) and it restarts on show; a finished cache needs no file and is kept.
 
-Measured on that 6,250-frame GIF (one desktop PC): cache pass 27 s (stride 8, 782 cached frames, 196 MB); a slider jump ≈12–14 ms; whole recording at 64x in **9.5 s** (was 6.9 min). GIF generation is unchanged, so existing `qc.gif` files work as they are.
+Measured on that 6,250-frame GIF (one desktop PC): cache pass 27 s (stride 8, 782 cached frames, 196 MB); a slider jump ≈12–14 ms; whole recording at 64x in **9.5 s** (was 6.9 min). Existing `qc.gif` files work as they are.
+
+**Lean GIFs (2026-12-08).** Tab 1 now writes each GIF frame as the mean of a block of movie frames, at most 1,000 frames per GIF (see the Tab 1 README, Step 3). Re-generated from the same 25,000-frame recording: 1,000 frames, 317 MB; the cache pass takes **~5 s** at stride 1, so the slider and every speed show every GIF frame, and 64x plays the whole recording in ~1 s (1x: 66 s). Older GIFs (every 4th frame, uncapped) still play as above.
 
 ### Step 2 — Playback scheduling + visibility hooks
 

@@ -105,7 +105,11 @@ class PreprocessTab(ctk.CTkFrame):
         # QC gif
         {"name": "downsample_t", "label": "Time downsample factor",
          "type": "int", "default": 4, "group": "QC gif",
-         "help": "keep every Nth frame for the preview"},
+         "help": "each GIF frame is the mean of at least N movie frames"},
+        {"name": "max_frames", "label": "Max gif frames",
+         "type": "int", "default": 1000, "group": "QC gif",
+         "help": "long recordings average bigger blocks so the GIF has at "
+                 "most this many frames (0 = no cap)"},
         {"name": "max_size_px", "label": "Max gif size (px)",
          "type": "int", "default": 512, "group": "QC gif"},
         {"name": "playback_fps", "label": "Playback FPS",

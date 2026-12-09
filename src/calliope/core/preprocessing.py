@@ -127,6 +127,81 @@ class PreprocessResult:
 # Shift  (make minimum zero, save as uint16)
 # ---------------------------------------------------------------------------
 
+# Cap on QC-GIF frames. Each GIF frame is the MEAN of a block of
+# consecutive movie frames: at least ``downsample_t`` of them, and more for
+# long recordings so the GIF never exceeds this many frames. 1,000 frames
+# at 512x512 is ~256 MB decoded, so Tab 2's scrub cache holds every frame
+# and the GIF plays through in about a minute at 15 fps. Averaging (not
+# every-Nth sampling) keeps a brief artefact in the GIF: dimmed by the
+# block size rather than dropped. 0 or None = no cap (block =
+# ``downsample_t``). GIFs written before 2026-12-08 hold every
+# ``downsample_t``-th frame instead, with no cap; Tab 2 plays both.
+QC_MAX_FRAMES = 1000
+
+
+def qc_block_size(n_frames: int, downsample_t: int = 4,
+                  max_frames: Optional[int] = QC_MAX_FRAMES) -> int:
+    """Movie frames averaged into each QC-GIF frame."""
+    block = max(1, int(downsample_t))
+    if max_frames:
+        block = max(block, -(-int(n_frames) // int(max_frames)))
+    return block
+
+
+def _qc_block_means(data: np.ndarray, block: int) -> np.ndarray:
+    """(ceil(T / block), Y, X) uint16 block means of an in-RAM (T, Y, X)
+    uint16 stack, rounded to nearest; the last block may be short."""
+    n = -(-data.shape[0] // block)
+    out = np.empty((n, *data.shape[1:]), dtype=np.uint16)
+    for k in range(n):
+        chunk = data[k * block:(k + 1) * block]
+        out[k] = (chunk.sum(axis=0, dtype=_qc_acc_dtype(block)) + len(chunk) // 2) // len(chunk)
+    return out
+
+
+def _qc_acc_dtype(block: int):
+    """uint32 holds a sum of up to 65,537 uint16 frames exactly (and is
+    faster to add into); bigger blocks fall back to uint64."""
+    return np.uint32 if block <= 65537 else np.uint64
+
+
+class _QcBlockMean:
+    """Streaming version of ``_qc_block_means``: feed frames one at a
+    time. Holds one uint32 accumulator frame plus the preallocated QC
+    stack (via ``_qc_put``, so the no-``np.stack`` memory fix stands)."""
+
+    def __init__(self, n_total: int, block: int) -> None:
+        self.block = max(1, int(block))
+        self.n = -(-int(n_total) // self.block)
+        self.qc: Optional[np.ndarray] = None
+        self.acc: Optional[np.ndarray] = None
+        self.k = 0        # frames in the current block
+        self.seen = 0     # frames fed in total
+
+    def add(self, frame: np.ndarray) -> None:
+        if self.acc is None:
+            self.acc = np.zeros(frame.shape, dtype=_qc_acc_dtype(self.block))
+        elif frame.shape != self.acc.shape:
+            raise ValueError(f"QC frame {self.seen} has shape {frame.shape}, "
+                             f"expected {self.acc.shape}")
+        self.acc += frame
+        self.k += 1
+        self.seen += 1
+        if self.k == self.block:
+            self._flush()
+
+    def _flush(self) -> None:
+        mean = ((self.acc + self.k // 2) // self.k).astype(np.uint16)
+        self.qc = _qc_put(self.qc, (self.seen - 1) // self.block, mean, self.n)
+        self.acc[...] = 0
+        self.k = 0
+
+    def finish(self, shape_yx) -> np.ndarray:
+        if self.k:
+            self._flush()
+        return _qc_finish(self.qc, self.seen, self.block, shape_yx)
+
+
 @dataclass
 class ShiftResult:
     """Outputs of ``shift_tiff_to_uint16``.
@@ -144,9 +219,9 @@ class ShiftResult:
     ------
     mean        : (Y, X) float32 per-pixel time average of the shifted
                   stack.
-    qc_frames   : (T // qc_downsample_t, Y, X) uint16 every-Nth shifted
-                  frame, ready to hand to ``make_qc_gif`` with
-                  ``downsample_t=1``.
+    qc_frames   : (ceil(T / block), Y, X) uint16 block means of the
+                  shifted movie (``qc_block_size``), ready to hand to
+                  ``make_qc_gif`` with ``downsample_t=1``.
     n_frames    : exact T (number of pages in the shifted stack).
     """
     mean: np.ndarray
@@ -159,6 +234,7 @@ def shift_tiff_to_uint16(
     dst_tiff: Path,
     progress_cb: Optional[Callable[[str], None]] = None,
     qc_downsample_t: int = 4,
+    qc_max_frames: Optional[int] = QC_MAX_FRAMES,
 ) -> ShiftResult:
     """Shift TIFF so min=0 and rewrite as uint16; also return mean + QC samples.
 
@@ -204,11 +280,12 @@ def shift_tiff_to_uint16(
                 f"Shifted max {data.max()} > 65535; uint16 overflow."
             )
         data = data.astype(np.uint16)
-        # Free: mean over already-in-RAM stack; ``data[::N]`` is a
-        # stride view (no copy) -- ``ascontiguousarray`` makes a small
-        # contiguous block that we can hand to Pillow later.
+        # Mean over the already-in-RAM stack, then the QC block means
+        # (one uint32 frame of scratch per block; the output is the
+        # same size as, or smaller than, the old every-Nth copy).
         mean = data.mean(axis=0, dtype=np.float64).astype(np.float32)
-        qc_frames = np.ascontiguousarray(data[::qc_step])
+        qc_frames = _qc_block_means(
+            data, qc_block_size(data.shape[0], qc_step, qc_max_frames))
         _log(f"[shift] writing {dst_tiff.name} ({data.shape[0]} pages)")
         tifffile.imwrite(str(dst_tiff), data)
         _log(f"[shift] done -> {dst_tiff.name}")
@@ -228,6 +305,7 @@ def shift_tiff_to_uint16(
             src_tiff, dst_tiff,
             progress_cb=_log,
             qc_downsample_t=qc_step,
+            qc_max_frames=qc_max_frames,
         )
         return ShiftResult(
             mean=mean, qc_frames=qc_frames,
@@ -240,6 +318,7 @@ def _shift_tiff_streaming(
     dst_tiff: Path,
     progress_cb: Optional[Callable[[str], None]] = None,
     qc_downsample_t: int = 4,
+    qc_max_frames: Optional[int] = QC_MAX_FRAMES,
 ) -> tuple[np.ndarray, np.ndarray, int]:
     """Page-by-page shift + uint16 rewrite for memory-strapped runs.
 
@@ -249,8 +328,7 @@ def _shift_tiff_streaming(
         Pass 2 - re-open the source and the output, write each page
                  shifted into the new file, AND on the same iteration
                  accumulate a ``float64`` per-pixel sum (for the mean
-                 image) and copy every ``qc_downsample_t``-th shifted
-                 frame into a small list (for the QC gif).
+                 image) and the QC block means (``_QcBlockMean``).
 
     Returns ``(mean, qc_frames, n_pages)`` so the caller does not need
     to read the shifted output back from disk. Never holds more than
@@ -290,8 +368,7 @@ def _shift_tiff_streaming(
     # folding mean accumulator + QC frame sampling into the same loop.
     _log(f"[shift] streaming write {dst_tiff.name}")
     sum_arr: Optional[np.ndarray] = None
-    qc: Optional[np.ndarray] = None
-    qc_n = -(-n_pages // qc_step)  # ceil: frames 0, step, 2*step, ...
+    qc = _QcBlockMean(n_pages, qc_block_size(n_pages, qc_step, qc_max_frames))
     with tifffile.TiffFile(str(src_tiff)) as tf, \
             tifffile.TiffWriter(str(dst_tiff), bigtiff=True) as tw:
         for i, page in enumerate(tf.pages):
@@ -305,15 +382,14 @@ def _shift_tiff_streaming(
             if sum_arr is None:
                 sum_arr = np.zeros(frame.shape, dtype=np.float64)
             sum_arr += frame
-            if i % qc_step == 0:
-                qc = _qc_put(qc, i // qc_step, frame, qc_n)
+            qc.add(frame)
             if (i + 1) % 2000 == 0:
                 _log(f"[shift]   write {i + 1}/{n_pages}")
 
     if sum_arr is None:
         raise ValueError(f"shift: source TIFF {src_tiff} has no pages")
     mean = (sum_arr / max(1, n_pages)).astype(np.float32)
-    qc_frames = _qc_finish(qc, i + 1, qc_step, sum_arr.shape)
+    qc_frames = qc.finish(sum_arr.shape)
     return mean, qc_frames, n_pages
 
 
@@ -667,7 +743,9 @@ def make_qc_gif(
     recording for motion / drift / focus issues. We need to:
         1. Drop most frames -- a 10-minute @ 15 fps movie is 9000
            frames, way too many for a smooth GIF. Keep every
-           ``downsample_t``th frame instead.
+           ``downsample_t``th frame instead. (The pipelines pass
+           ``downsample_t=1``: they hand in block means already, see
+           ``qc_block_size``.)
         2. Auto-window: pick percentile-based clip points so the
            GIF isn't wasted on bright outliers.
         3. Down-resolution if any side is over ``max_size_px``.
@@ -752,8 +830,10 @@ def preprocess_tiff(
     progress_cb
         Optional callback receiving status strings.
     qc_params
-        Optional overrides for ``make_qc_gif`` (keys: ``downsample_t``,
-        ``max_size_px``, ``playback_fps``, ``clip_low``, ``clip_high``).
+        Optional overrides for the QC gif (keys: ``downsample_t`` and
+        ``max_frames``, which set the block size, see ``qc_block_size``;
+        ``max_size_px``, ``playback_fps``, ``clip_low``, ``clip_high``,
+        passed to ``make_qc_gif``).
     """
     # Resolve to an absolute path; raise if the file doesn't exist
     # so the user gets a clean error instead of a cryptic "file not
@@ -785,11 +865,13 @@ def preprocess_tiff(
     # read loop so we don't pay another full read of the shifted output.
     qc_kwargs = dict(qc_params or {})
     qc_downsample_t = max(1, int(qc_kwargs.pop("downsample_t", 4)))
+    qc_max_frames = qc_kwargs.pop("max_frames", QC_MAX_FRAMES)
     log(f"[1/3] Shifting {src.name} -> {shifted_path.name}")
     shifted = shift_tiff_to_uint16(
         src, shifted_path,
         progress_cb=log,
         qc_downsample_t=qc_downsample_t,
+        qc_max_frames=qc_max_frames,
     )
     Y, X = shifted.mean.shape
     T = int(shifted.n_frames)
@@ -799,7 +881,8 @@ def preprocess_tiff(
     np.save(str(mean_path), shifted.mean)
 
     # ---- Step 3: animated QC GIF (no re-read; frames already sampled) ----
-    log("[3/3] Writing QC gif")
+    log(f"[3/3] Writing QC gif ({len(shifted.qc_frames)} frames, each the mean "
+        f"of {qc_block_size(T, qc_downsample_t, qc_max_frames)} movie frames)")
     make_qc_gif(shifted.qc_frames, gif_path, downsample_t=1, **qc_kwargs)
 
     log(f"Done. Output -> {out_dir}")
@@ -905,19 +988,15 @@ def preprocess_tiff_group(
     # cost of the QC/mean step.
     qc_kwargs = dict(qc_params or {})
     downsample_t = max(1, int(qc_kwargs.pop("downsample_t", 4)))
+    qc_max_frames = qc_kwargs.pop("max_frames", QC_MAX_FRAMES)
     log(f"[2/2] Writing {len(srcs)} shifted TIFFs into {out_dir} "
         f"(+ mean + QC accumulation)")
     sum_arr: Optional[np.ndarray] = None
-    qc: Optional[np.ndarray] = None
-    # ceil: global frames 0, ds, 2*ds, ... of the concatenated stack.
-    qc_n = -(-sum(page_counts) // downsample_t)
+    # One block-mean accumulator over the concatenated movie, so blocks
+    # run straight across file boundaries.
+    qc_block = qc_block_size(sum(page_counts), downsample_t, qc_max_frames)
+    qc = _QcBlockMean(sum(page_counts), qc_block)
     total_frames = 0
-    # ``qc_index`` is the global frame counter across files so the
-    # ``i % downsample_t == 0`` sample pattern continues seamlessly
-    # over concatenated TIFFs (matches the old pass-4 behaviour where
-    # each file was sampled independently with stride ``downsample_t``;
-    # the global counter makes the result file-boundary-agnostic).
-    qc_index = 0
     for src, dst, src_pages in zip(srcs, shifted_paths, page_counts):
         reuse = False
         if dst.exists() and not overwrite:
@@ -948,9 +1027,7 @@ def preprocess_tiff_group(
                     if sum_arr is None:
                         sum_arr = np.zeros(frame.shape, dtype=np.float64)
                     sum_arr += frame
-                    if qc_index % downsample_t == 0:
-                        qc = _qc_put(qc, qc_index // downsample_t, frame, qc_n)
-                    qc_index += 1
+                    qc.add(frame)
                     if (i + 1) % 2000 == 0:
                         log(f"[2/2]     scan {i + 1}/{n_pages}")
                 total_frames += n_pages
@@ -969,9 +1046,7 @@ def preprocess_tiff_group(
                 if sum_arr is None:
                     sum_arr = np.zeros(frame.shape, dtype=np.float64)
                 sum_arr += frame
-                if qc_index % downsample_t == 0:
-                    qc = _qc_put(qc, qc_index // downsample_t, frame, qc_n)
-                qc_index += 1
+                qc.add(frame)
                 if (i + 1) % 2000 == 0:
                     log(f"[2/2]     write {i + 1}/{n_pages}")
             total_frames += n_pages
@@ -985,8 +1060,9 @@ def preprocess_tiff_group(
     np.save(str(mean_path), mean)
     log(f"[2/2]   mean over {total_frames} frames ({Y}x{X})")
 
-    log("[2/2] Writing QC gif")
-    movie = _qc_finish(qc, qc_index, downsample_t, (Y, X))
+    movie = qc.finish((Y, X))
+    log(f"[2/2] Writing QC gif ({len(movie)} frames, each the mean of "
+        f"{qc_block} movie frames)")
     make_qc_gif(movie, gif_path, downsample_t=1, **qc_kwargs)
 
     log(f"Done. Output -> {out_dir}")
@@ -1260,7 +1336,7 @@ def load_existing_preprocess(
 # matches the rest of the ``core.*`` headless entry points.
 
 
-_QC_KEYS = ("downsample_t", "max_size_px", "playback_fps",
+_QC_KEYS = ("downsample_t", "max_frames", "max_size_px", "playback_fps",
             "clip_low", "clip_high")
 
 

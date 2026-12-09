@@ -64,7 +64,7 @@ tifffile.imwrite(dst, data)
 
 Single file: `mean = movie.mean(axis=0)`, cast to `float32`, save as `mean.npy`.
 
-Group: inside the pass-2 write loop, each shifted frame is added to a running `float64` 2D accumulator (and every `downsample_t`-th frame is copied out for the QC GIF); the sum is divided by the total frame count at the end. This avoids materialising the concatenated movie and avoids re-reading the shifted output.
+Group: inside the pass-2 write loop, each shifted frame is added to a running `float64` 2D accumulator (and added to the current QC block, see Step 3); the sum is divided by the total frame count at the end. This avoids materialising the concatenated movie and avoids re-reading the shifted output.
 
 ---
 
@@ -72,12 +72,16 @@ Group: inside the pass-2 write loop, each shifted frame is added to a running `f
 
 `make_qc_gif(movie, gif_path, downsample_t=4, max_size_px=512, playback_fps=15, clip_low=1, clip_high=99.5)`:
 
-1. **Time downsample.** Keep every `downsample_t`-th frame.
+1. **Time downsample.** In the pipeline this happens before `make_qc_gif`, during the shift read loop, as **block means** (since 2026-12-08): each GIF frame is the mean of `block = max(downsample_t, ceil(T / max_frames))` consecutive movie frames (`qc_block_size`; `max_frames` default 1000, the last block may be short). `make_qc_gif` itself still keeps every `downsample_t`-th frame of whatever it is given, and the pipeline passes `downsample_t=1`.
 2. **Intensity rescale.** Clip to `[percentile(1), percentile(99.5)]`, rescale to `[0, 255]`, cast to `uint8`. Robust percentiles, not min/max.
 3. **Spatial downscale** (PIL bilinear) until the long edge ≤ `max_size_px`.
 4. **GIF write** via `PIL.Image.save(append_images=...)` with `duration=1000/playback_fps` ms per frame, `loop=0`, `optimize=True`.
 
-For groups, the QC frames sampled during the write loop (one global frame counter across files, so the stride continues seamlessly over file boundaries) are stacked before encoding, with `downsample_t=1` passed through (since downsampling already happened during sampling).
+For groups, one block accumulator runs over the concatenated movie, so blocks continue straight across file boundaries; the block means go into one preallocated stack (no `np.stack` copy) and are encoded with `downsample_t=1`.
+
+**Why block means and a cap (2026-12-08).** Every-Nth sampling can drop a brief artefact (a bubble, a jump) that falls between kept frames; a block mean keeps it, dimmed by the block size. The cap keeps long recordings reviewable: 25,000 movie frames used to give a 6,250-frame, ~1 GB GIF; now 1,000 frames (blocks of 25). 1,000 frames at 512 px is ~256 MB decoded, which Tab 2's scrub cache holds in full, so its slider shows every GIF frame. Peak memory is no worse: the QC stack has at most as many frames as before, plus one `uint32` accumulator frame.
+
+**Old vs new `qc.gif`.** GIFs written before 2026-12-08 hold every `downsample_t`-th frame with no cap (e.g. 6,250 frames for 25,000); newer ones hold block means, at most `max_frames` frames. Frame counts therefore differ between old and new runs of the same recording. Tab 2 plays both; re-run Tab 1 (Force rerun) to regenerate an old one.
 
 ---
 
@@ -118,13 +122,14 @@ The **Advanced...** button opens a modal `AdvancedDialog` auto-built from `Prepr
 
 ### QC gif
 
-All five are consumed by `make_qc_gif` (`core/preprocessing.py:610`), except that `downsample_t` is actually applied one step earlier — during the shift read loop (`shift_tiff_to_uint16(..., qc_downsample_t=...)`, `core/preprocessing.py:164`), so the heavy stack is never re-read just to sample frames. `make_qc_gif` is then called with `downsample_t=1` on the already-sampled frames (`core/preprocessing.py:758`, `:946`).
+`max_frames` and `downsample_t` set the QC block size (below); the other four are consumed by `make_qc_gif` (`core/preprocessing.py:610`), except that `downsample_t` is actually applied one step earlier — during the shift read loop (`shift_tiff_to_uint16(..., qc_downsample_t=...)`, `core/preprocessing.py:164`), so the heavy stack is never re-read just to sample frames. `make_qc_gif` is then called with `downsample_t=1` on the already-sampled frames (`core/preprocessing.py:758`, `:946`).
 
 | Setting (`key`) | Default | What it does | What it means to you |
 |---|---|---|---|
-| `downsample_t` | `4` | Keep every Nth frame: `movie[::max(1, int(downsample_t))]` (`:637`); in the real pipeline the stride is applied during the shift pass (`:164`). Clamped to ≥1, so `0`/negative ⇒ keep every frame. A 9000-frame 10-min @ 15 fps movie ÷ 4 ≈ 2250 GIF frames. | Higher = fewer frames = smaller, faster-to-write GIF that **skips more of the recording** (fast transients can fall between kept frames). Lower (toward 1) = every frame, smooth but huge file and slow encode. Raise it for long recordings; lower it if you're hunting brief events in the preview. |
+| `downsample_t` | `4` | Minimum QC block: each GIF frame is the mean of at least this many consecutive movie frames (`qc_block_size`, applied during the shift pass). Clamped to ≥1. A 2,000-frame movie ÷ 4 = 500 GIF frames. Before 2026-12-08: keep every Nth frame. | Higher = fewer, smoother (more averaged) frames; a brief event is dimmed more but never skipped. Lower (toward 1) = more frames, closer to the raw movie. |
+| `max_frames` | `1000` | Cap on GIF frames: the block grows to `ceil(T / max_frames)` when that is bigger than `downsample_t`. `0` = no cap. 25,000 frames → blocks of 25 → 1,000 GIF frames. Added 2026-12-08. | Keeps long recordings quick to review (about a minute at 1x, ~1 s at 64x in Tab 2, slider shows every GIF frame). Raise it (or set 0) for finer time resolution in the preview at the cost of a bigger GIF and a slower first load in Tab 2. |
 | `max_size_px` | `512` | Long-edge cap. If `max(im.size) > max_size_px`, each frame is bilinear-resized so its longest side equals the cap (`:660`). At/below the cap (512×512 raw) it's a no-op. | Higher = sharper preview, bigger file. Lower = coarser, smaller file — useful if you're scanning many recordings and only need to spot gross motion/drift/focus. Set it ≥ your raw frame size to keep full resolution. |
-| `playback_fps` | `15` | Per-frame display duration: `duration_ms = max(1, round(1000 / playback_fps))` written into the GIF header (`:670`). 15 fps ⇒ ~67 ms/frame. Does **not** resample — it only sets playback speed. | Purely cosmetic playback speed. Raise to skim long recordings faster; lower to slow-motion through a region. Note it pairs with `downsample_t`: at `downsample_t=4` the GIF plays 4× wall-clock speed regardless of this value, since 3 of every 4 frames are gone. |
+| `playback_fps` | `15` | Per-frame display duration: `duration_ms = max(1, round(1000 / playback_fps))` written into the GIF header (`:670`). 15 fps ⇒ ~67 ms/frame. Does **not** resample — it only sets playback speed. | Purely cosmetic playback speed. Raise to skim long recordings faster; lower to slow-motion through a region. Note it pairs with the block size: with blocks of 4 the GIF plays 4× wall-clock speed at 15 fps (blocks of 25 ⇒ 25×), since each GIF frame stands for a whole block. |
 | `clip_low` | `1.0` | Lower percentile for the display window. `lo = np.percentile(sample, clip_low)` over a strided ≤200-frame subsample (`:641`–`:643`); pixels ≤ `lo` map to black. Keep in `0`–`100` and below `clip_high`. | Raise to crush more dark background to black (higher contrast, but you may clip dim cells); lower (toward 0) to preserve faint signal at the cost of a washed-out, noisy-looking floor. |
 | `clip_high` | `99.5` | Upper percentile. `hi = np.percentile(sample, clip_high)`; pixels ≥ `hi` saturate to white (`:644`). Window `[lo, hi]` is rescaled to `[0, 255]` per frame. Keep in `0`–`100` and above `clip_low`. | Lower it (toward, say, 98) to brighten and reveal dim structure when bright outliers are washing out the frame; raise toward 100 to keep bright peaks from saturating. This is the main knob if the GIF looks all-black or all-white. Percentiles are robust to a few hot pixels — that's why they're used instead of min/max. |
 
