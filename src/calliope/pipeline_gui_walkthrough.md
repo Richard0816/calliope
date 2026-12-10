@@ -115,7 +115,7 @@ Whether scratch and output share a physical drive (detected via `os.stat(...).st
 
 ## Tab 2 — QC Preview
 
-**What it does.** Pure visualization. Plays the GIF from Tab 1 next to the mean image. **Play/Pause**, a **Speed** selector (1x–64x) and a **frame slider** make review fast: a few seconds after loading (one background pass over the GIF: ~5 s for a GIF made since 2026-12-08, which has at most 1,000 frames; ~30 s for an older 6,000-frame, 1 GB one) the slider jumps to any frame and 64x shows a whole recording in about 10 s. High speeds and the slider show averages of a few consecutive frames when the GIF is too long to hold every frame (the status line says how many, e.g. "8-frame averages"); 1x still plays every frame.
+**What it does.** Pure visualization. Plays the GIF from Tab 1 next to the mean image. **Play/Pause**, a **Speed** selector (1x–64x) and a **frame slider** make review fast: a few seconds after loading (one background pass over the GIF: ~5 s for a GIF made since 2026-12-08, which by default has at most 1,000 frames; ~30 s for an older 6,000-frame, 1 GB one) the slider jumps to any frame and 64x shows a whole recording in about 10 s. High speeds and the slider show averages of a few consecutive frames when the GIF is too long to hold every frame (the status line says how many, e.g. "8-frame averages"); 1x still plays every frame.
 
 **Why it matters.** This is where you catch:
 

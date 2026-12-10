@@ -126,6 +126,9 @@ class _ProfStub:
     def _effective_row_params(self, row):
         return BatchTab._effective_row_params(self, row)
 
+    def _row_max_frames(self, rp):
+        return BatchTab._row_max_frames(self, rp)
+
 
 def test_resource_profile_conservative_then_restore():
     from calliope.core import utils as u
@@ -234,3 +237,19 @@ def test_resource_profile_blank_row_uses_batch_default():
     assert stub._app.detection_tab._params["use_gpu_dff"] is True
     assert stub._app.xcorr_tab.gpu_var.get() is True
     assert stub._app.preprocess_tab._params["downsample_t"] == 6
+
+
+def test_resource_profile_uses_the_rows_max_frames():
+    # A row's own QC cap wins over the Tab 1 baseline, retries halve the
+    # row's cap, and a row with the cap off (0) keeps it off until a retry.
+    stub = _ProfStub()
+    stub._baseline_max_frames = 1000
+    prep = stub._app.preprocess_tab
+    BatchTab._apply_resource_profile(stub, _Row(0, {"max_frames": 200}), "preprocess")
+    assert prep._params["max_frames"] == 200
+    BatchTab._apply_resource_profile(stub, _Row(1, {"max_frames": 200}), "preprocess")
+    assert prep._params["max_frames"] == 100
+    BatchTab._apply_resource_profile(stub, _Row(0, {"max_frames": 0}), "preprocess")
+    assert prep._params["max_frames"] == 0
+    BatchTab._apply_resource_profile(stub, _Row(2, {"max_frames": 0}), "preprocess")
+    assert prep._params["max_frames"] == 250
