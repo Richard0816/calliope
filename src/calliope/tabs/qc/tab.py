@@ -48,6 +48,13 @@ the scrubbed frame first. Neither thread touches Tk: they fill a dict
 that the Tk thread polls. An unfinished pass is cancelled on tab-hide
 (so the file lock is still dropped); a finished cache needs no file.
 
+Timing: Pillow merges identical consecutive GIF frames into one frame
+with the summed duration, so the viewer counts display *ticks*, not GIF
+frames: a frame lasting k times the shortest one is held for k ticks,
+and the slider, frame counter and speeds are all in ticks. Running off
+the end only wraps if the file really holds that many frames (and ends
+with its end marker); a truncated GIF stops playback with an error.
+
 Class layout
 ------------
 ``QcTab(ctk.CTkFrame)``
@@ -123,6 +130,15 @@ class QcTab(ctk.CTkFrame):
     _play_btn = None
     _slider = None
     _visible = False          # between on_tab_shown and on_tab_hidden
+    # Ticks: ``_gif_index`` is the display tick on screen. The open handle
+    # is on GIF frame ``_gif_frame``, ``_gif_sub`` ticks into its
+    # ``_gif_units`` ticks; ``_stream_at`` is the tick the handle shows.
+    _gif_frame = 0
+    _gif_sub = 0
+    _gif_units = 1
+    _gif_unit_ms = None       # shortest frame duration seen = one tick
+    _gif_n_gif = None         # GIF frame count, once checked
+    _stream_at = 0
     # Status line: ``_render_status`` is its only writer. An error (set via
     # ``_fail``) is sticky until the next ``_load_gif`` and stops playback.
     _error = None             # str while the viewer is in an error state
@@ -314,6 +330,9 @@ class QcTab(ctk.CTkFrame):
             self._slider.set(0)
         self._gif_index = 0
         self._gif_n_frames = 0
+        self._gif_frame = self._gif_sub = self._stream_at = 0
+        self._gif_units = 1
+        self._gif_unit_ms = self._gif_n_gif = None
         self._gif_path = gif_path
         self._stream_failed = False
         self._error = self._cache_error = None   # a new load clears errors
@@ -356,13 +375,13 @@ class QcTab(ctk.CTkFrame):
             self._gif_im = None
 
     def _show_frame(self, index: int, paint: bool = True) -> bool:
-        """Seek to ``index`` and paint it into the label.
+        """Seek the open handle to GIF frame ``index`` and paint it.
 
         Seeks only ever advance by one or wrap to 0, so Pillow composites
-        palette/disposal frames correctly. Returns ``False`` if the frame
-        can't be decoded (e.g. an empty GIF), after reporting why through
-        ``_fail``. Updates ``self._gif_index`` and learns
-        ``self._gif_n_frames`` the first time we run off the end.
+        palette/disposal frames correctly. Running off the end wraps to 0
+        once ``_check_end`` has confirmed it is the real end. Returns
+        ``False`` if the frame can't be read, after reporting why through
+        ``_fail``. Sets ``_gif_frame`` and the ticks it lasts.
         """
         if self._gif_im is None:
             self._fail("GIF is not open.")
@@ -370,11 +389,11 @@ class QcTab(ctk.CTkFrame):
         try:
             self._gif_im.seek(index)
         except EOFError:
-            # Ran past the last frame: remember the length and wrap to 0.
             if index == 0:
                 self._fail("GIF has no frames.")
                 return False
-            self._gif_n_frames = index
+            if not self._check_end(index):
+                return False
             index = 0
             try:
                 self._gif_im.seek(0)
@@ -384,9 +403,12 @@ class QcTab(ctk.CTkFrame):
         except Exception as e:  # noqa: BLE001 - reported in the status line
             self._fail(f"GIF decode error: {e}")
             return False
-        self._gif_index = index
-        if not paint:
-            return True
+        self._gif_frame, self._gif_sub = index, 0
+        self._gif_units = self._units(index)
+        return self._paint_handle() if paint else True
+
+    def _paint_handle(self) -> bool:
+        """Paint the open handle's current frame."""
         self._showing_cache = False
         try:
             frame = self._gif_im.copy()   # decodes; a truncated GIF fails here
@@ -394,6 +416,55 @@ class QcTab(ctk.CTkFrame):
             self._fail(f"GIF decode error: {e}")
             return False
         return self._paint(frame)
+
+    def _units(self, g: int) -> int:
+        """Ticks GIF frame ``g`` lasts: the cache knows every duration; before
+        it is ready, use the shortest duration seen so far as one tick."""
+        c = self._cache
+        if c is not None and g + 1 < len(c[3]):
+            return int(c[3][g + 1] - c[3][g])
+        d = self._gif_im.info.get("duration") or 0
+        if d <= 0:
+            return 1
+        if self._gif_unit_ms is None or d < self._gif_unit_ms:
+            self._gif_unit_ms = d
+        return max(1, round(d / self._gif_unit_ms))
+
+    def _check_end(self, index: int) -> bool:
+        """Seeking GIF frame ``index`` hit EOF: the real end only if the file
+        holds exactly ``index`` frames; a truncated file goes to ``_fail``."""
+        if self._gif_n_gif is None:
+            try:
+                self._gif_n_gif = preprocessing.gif_frame_count(self._gif_path)
+            except preprocessing.GifTruncatedError as e:
+                self._fail(f"GIF is truncated: {e}")
+                return False
+            except Exception as e:  # noqa: BLE001 - reported in the status line
+                self._fail(f"GIF unreadable: {e}")
+                return False
+        if self._gif_n_gif != index:
+            self._fail(f"GIF is truncated: frame {index + 1} of "
+                       f"{self._gif_n_gif} could not be read")
+            return False
+        return True
+
+    def _step(self, paint: bool) -> bool:
+        """Advance the open handle one tick: hold a merged frame for its
+        ticks, else seek the next GIF frame (wrapping at the real end)."""
+        if self._gif_sub + 1 < self._gif_units:
+            self._gif_sub += 1
+            self._gif_index += 1
+        else:
+            last = self._gif_index
+            if not self._show_frame(self._gif_frame + 1, paint=False):
+                return False
+            if self._gif_frame == 0:            # wrapped: now we know the length
+                self._gif_n_frames = last + 1
+                self._gif_index = 0
+            else:
+                self._gif_index = last + 1
+        self._stream_at = self._gif_index
+        return self._paint_handle() if paint else True
 
     def _paint(self, frame: Image.Image) -> bool:
         """Put one PIL frame on the label."""
@@ -418,15 +489,15 @@ class QcTab(ctk.CTkFrame):
             # 1x always streams real frames from the file.
             self._gif_index = (self._gif_index + self._speed) % c[2]
             self._paint_cached()
-        elif self._gif_im is not None and self._gif_im.tell() == self._gif_index:
-            # Stream real frames from the open handle; skipped frames are
+        elif self._gif_im is not None and self._stream_at == self._gif_index:
+            # Stream real frames from the open handle; skipped ticks are
             # decoded but not painted.
             step = self._speed if c is not None else min(self._speed, self.STREAM_MAX_SPEED)
             for _ in range(step - 1):
-                if not self._show_frame(self._gif_index + 1, paint=False):
+                if not self._step(paint=False):
                     break
             else:
-                self._show_frame(self._gif_index + 1)
+                self._step(paint=True)
         elif c is not None and self._gif_path is not None and not self._stream_failed:
             # Slow speed after a scrub: the handle is elsewhere. Hold the
             # scrubbed frame while a thread walks a fresh handle there.
@@ -463,8 +534,10 @@ class QcTab(ctk.CTkFrame):
 
     def _fail(self, msg: str) -> None:
         """Enter the error state: stop playback, show Play, keep ``msg``
-        on the status line until the next ``_load_gif``."""
-        self._error = msg
+        on the status line until the next ``_load_gif``. The first error
+        is the cause, so a later one does not replace it."""
+        if self._error is None:
+            self._error = msg
         self._stop_playback()
         if self._gif_animate_var.get():
             self._gif_animate_var.set(False)
@@ -492,9 +565,10 @@ class QcTab(ctk.CTkFrame):
         return text
 
     def _paint_cached(self) -> None:
-        frames, stride, _ = self._cache
+        frames, stride, _, offsets = self._cache
+        g = int(np.searchsorted(offsets, self._gif_index, side="right")) - 1
         self._showing_cache = True
-        self._paint(Image.fromarray(frames[min(self._gif_index // stride, len(frames) - 1)]))
+        self._paint(Image.fromarray(frames[min(g // stride, len(frames) - 1)]))
 
     def _on_play_button(self) -> None:
         self._gif_animate_var.set(not self._gif_animate_var.get())
@@ -531,6 +605,8 @@ class QcTab(ctk.CTkFrame):
                 box["result"] = preprocessing.build_preview_cache(
                     gif_path, preprocessing.preview_budget_bytes(), stop,
                     lambda n: box.__setitem__("n", n))
+            except preprocessing.GifTruncatedError as e:
+                box["error"], box["truncated"] = str(e), True
             except Exception as e:  # noqa: BLE001 - reported in the status line
                 box["error"] = str(e)
 
@@ -552,11 +628,23 @@ class QcTab(ctk.CTkFrame):
         self._cache_box = self._cache_stop = self._cache_thread = None
         if "error" in box or box["result"] is None:
             self._cache_error = box.get("error", "cancelled")
-            if self._gif_job is None:
+            if box.get("truncated"):
+                self._fail(f"GIF is truncated: {box['error']}")
+            elif self._gif_job is None:
                 self._render_status()
             return
         self._cache = box["result"]
-        n = self._cache[2]
+        n, offsets = self._cache[2], self._cache[3]
+        self._gif_n_gif = len(offsets) - 1
+        if self._gif_im is not None and self._stream_at == self._gif_index:
+            # Restate the stream position in the cache's ticks (the stream
+            # only knew the durations it had seen so far).
+            g = self._gif_frame
+            self._gif_units = int(offsets[g + 1] - offsets[g])
+            self._gif_sub = min(self._gif_sub, self._gif_units - 1)
+            self._gif_index = self._stream_at = int(offsets[g]) + self._gif_sub
+        else:
+            self._gif_index %= n
         if self._slider is not None:
             self._slider.configure(from_=0, to=max(1, n - 1),
                                    number_of_steps=max(1, n - 1), state="normal")
@@ -581,18 +669,29 @@ class QcTab(ctk.CTkFrame):
         opens a fresh handle and walks it to the target. Returns ``True``
         once the handle is in place (and paints that frame)."""
         target = self._gif_index
+        offsets = self._cache[3]
+        g = int(np.searchsorted(offsets, target, side="right")) - 1
         box = self._seek_box
         if box is not None and box["target"] == target:
             if "error" in box:
                 self._seek_box = None
-                self._stream_failed = True     # sticky until the next load
+                if box.get("opened"):
+                    # The file is there but a frame failed: a real error.
+                    self._fail(f"GIF decode error: {box['error']}")
+                else:
+                    # The file is unavailable: play the cache until the
+                    # next Play or tab show retries.
+                    self._stream_failed = True
                 return False
             if "im" not in box:
                 return False
             self._seek_box = None
             self._close_gif()
             self._gif_im = box["im"]
-            self._show_frame(target)
+            self._gif_frame, self._gif_sub = g, target - int(offsets[g])
+            self._gif_units = int(offsets[g + 1] - offsets[g])
+            self._stream_at = target
+            self._paint_handle()
             return True
         self._cancel_seek()
         # ``lock`` makes "hand the handle over" and "cancel" atomic, so a
@@ -604,7 +703,8 @@ class QcTab(ctk.CTkFrame):
             im = None
             try:
                 im = Image.open(str(path))
-                for i in range(1, target + 1):
+                box["opened"] = True
+                for i in range(1, g + 1):
                     if box["stop"].is_set():
                         break
                     im.seek(i)
@@ -644,6 +744,7 @@ class QcTab(ctk.CTkFrame):
         if self._error is not None or (self._gif_im is None and self._cache is None):
             return
         self._stop_playback()
+        self._stream_failed = False         # retry the file if it was unavailable
         self._gif_job = self.after(self.FRAME_MS, self._advance_gif)
         self._render_status()
 
@@ -713,8 +814,10 @@ class QcTab(ctk.CTkFrame):
             self._start_cache_build(self._gif_path)
         if self._gif_im is not None or self._cache is not None:
             self._start_playback()
-        elif self._gif_path is not None and self._gif_path.exists():
+        elif have_file:
             self._load_gif(self._gif_path)
+        elif self._gif_path is not None:
+            self._fail("GIF missing.")
 
     def destroy(self) -> None:
         """Opening another run rebuilds the tabs without hiding this one

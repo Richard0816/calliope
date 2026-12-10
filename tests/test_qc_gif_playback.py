@@ -260,7 +260,7 @@ def _built_tab(tmp_path, n_frames=40, budget=None):
 def test_cache_averages_blocks_under_budget_and_keeps_brief_artefact(tmp_path):
     gif = _write_artefact_gif(tmp_path / "a.gif", 40)
     budget = 64 * 10                                   # room for 10 8x8 frames
-    frames, stride, n = build_preview_cache(gif, budget)
+    frames, stride, n, _off = build_preview_cache(gif, budget)
     assert n == 40 and stride == 4 and len(frames) == 10
     assert len(frames) * frames[0].nbytes <= budget
     # each cached frame is its block's mean; the one-frame bright artefact
@@ -273,7 +273,7 @@ def test_cache_averages_blocks_under_budget_and_keeps_brief_artefact(tmp_path):
 
 def test_cache_keeps_every_frame_when_it_fits(tmp_path):
     gif = _write_artefact_gif(tmp_path / "a.gif", 9)
-    frames, stride, n = build_preview_cache(gif, 10**6)
+    frames, stride, n, _off = build_preview_cache(gif, 10**6)
     assert (n, stride, len(frames)) == (9, 1, 9)
     assert [int(f.max()) for f in frames] == list(range(9))
 
@@ -335,7 +335,7 @@ def test_slow_speed_after_scrub_reseeks_in_background(tmp_path):
 
 def test_cache_tail_block_maps_last_frames(tmp_path):
     gif = _write_artefact_gif(tmp_path / "a.gif", 11, bright=99)   # 0..10
-    frames, stride, n = build_preview_cache(gif, 64 * 3)           # room for 3
+    frames, stride, n, _off = build_preview_cache(gif, 64 * 3)           # room for 3
     assert (n, stride) == (11, 4)
     assert len(frames) == 3                                         # 0-3, 4-7, 8-10
     assert frames[10 // stride].max() == 9                          # mean(8,9,10)
@@ -609,3 +609,196 @@ def test_a_new_load_clears_the_previous_error(tmp_path, monkeypatch):
     assert tab.gif_status.get().startswith("Playing - frame 1/")
     tab.on_tab_hidden()
 
+
+# --- 1.0.4 review round 4 --------------------------------------------------
+
+def _write_merged_gif(path: Path) -> Path:
+    """Values 0, 90, 90, 90, 30: Pillow merges the three identical frames
+    into one GIF frame lasting 3 x 66 ms."""
+    frames = [Image.new("L", (8, 8), color=v) for v in (0, 90, 90, 90, 30)]
+    frames[0].save(str(path), save_all=True, append_images=frames[1:], duration=66, loop=0)
+    return path
+
+
+def test_merged_identical_frames_keep_their_time_in_the_cache(tmp_path):
+    # Finding 1: a merged frame stands for its whole duration.
+    gif = _write_merged_gif(tmp_path / "m.gif")
+    with Image.open(gif) as im:
+        assert im.n_frames == 3                       # Pillow merged them
+    frames, stride, n, off = build_preview_cache(gif, 10**6)
+    assert (n, stride, list(off)) == (5, 1, [0, 1, 4, 5])
+    # averages are weighted by duration: (0*1 + 90*3) / 4 = 67.5 -> 68
+    frames, stride, n, off = build_preview_cache(gif, 64)
+    assert stride == 2 and frames[0].max() == 68
+
+
+def test_merged_identical_frames_are_held_while_streaming(tmp_path):
+    gif = _write_merged_gif(tmp_path / "m.gif")
+    tab, _clock = _make_tab(animate=True)
+    tab._visible = False                              # no cache: streaming only
+    tab._load_gif(gif)
+    seen = []
+    for _ in range(5):
+        tab._advance_gif()
+        seen.append((tab._gif_index, tab._gif_im.tell()))
+    assert seen == [(1, 1), (2, 1), (3, 1), (4, 2), (0, 0)]
+    assert tab._gif_n_frames == 5 and tab._error is None
+
+
+def test_slider_and_reseek_count_merged_frames_as_ticks(tmp_path):
+    gif = _write_merged_gif(tmp_path / "m.gif")
+    tab, _clock = _make_tab(animate=False)
+    tab._load_gif(gif)
+    tab._cache_thread.join(5)
+    tab._poll_cache()
+    assert tab._cache[2] == 5 and "frame 1/5" in tab.gif_status.get()
+    tab._on_scrub(2)                                  # middle of the merged frame
+    tab._advance_gif()                                # 1x: re-seek in background
+    deadline = time.time() + 5
+    while "im" not in tab._seek_box and time.time() < deadline:
+        time.sleep(0.01)
+    tab._advance_gif()                                # lands on GIF frame 1
+    assert (tab._gif_index, tab._gif_im.tell()) == (2, 1)
+    tab._advance_gif()
+    assert (tab._gif_index, tab._gif_im.tell()) == (3, 1)   # still held
+    tab._advance_gif()
+    assert (tab._gif_index, tab._gif_im.tell()) == (4, 2)
+    tab.on_tab_hidden()
+
+
+def _cut_between_frames(gif: Path, keep: int) -> Path:
+    """Truncate ``gif`` right after frame ``keep``'s data: Pillow then
+    reads a clean ``keep``-frame GIF with no error of its own."""
+    from io import BytesIO
+    data = gif.read_bytes()
+    for cut in range(len(data) - 1, 0, -1):
+        try:
+            with Image.open(BytesIO(data[:cut])) as im:
+                if im.n_frames != keep:
+                    continue
+                for i in range(keep):
+                    im.seek(i)
+                    im.copy()
+        except Exception:
+            continue
+        gif.write_bytes(data[:cut])
+        return gif
+    raise AssertionError("no clean cut found")
+
+
+def test_truncated_gif_stops_with_an_error_instead_of_looping(tmp_path):
+    # Finding 2: a cut between frames used to read as a normal end.
+    gif = _cut_between_frames(_write_gif(tmp_path / "qc.gif", 4), 2)
+    tab, _clock = _make_tab(animate=True)
+    tab._visible = False
+    tab._load_gif(gif)
+    tab._advance_gif()                                # frame 2 of 2
+    tab._advance_gif()                                # runs off the end
+    assert tab.gif_status.get() == "GIF is truncated: the file has no end marker"
+    assert tab._gif_job is None and tab._gif_n_frames == 0
+
+
+def test_truncated_gif_fails_the_cache_pass_too(tmp_path):
+    from calliope.tabs.qc.logic import GifTruncatedError
+    gif = _cut_between_frames(_write_gif(tmp_path / "qc.gif", 4), 2)
+    with pytest.raises(GifTruncatedError):
+        build_preview_cache(gif, 10**6)
+    tab, _clock = _make_tab(animate=False)
+    tab._load_gif(gif)
+    tab._cache_thread.join(5)
+    tab._poll_cache()
+    assert tab._cache is None
+    assert tab.gif_status.get() == "GIF is truncated: the file has no end marker"
+
+
+def test_end_of_file_short_of_the_frame_count_is_truncation(tmp_path, monkeypatch):
+    import calliope.tabs.qc.tab as qct
+    gif = _write_gif(tmp_path / "qc.gif", 2)
+    monkeypatch.setattr(qct.preprocessing, "gif_frame_count", lambda p: 4)
+    tab, _clock = _make_tab(animate=True)
+    tab._visible = False
+    tab._load_gif(gif)
+    tab._advance_gif()
+    tab._advance_gif()
+    assert tab.gif_status.get() == "GIF is truncated: frame 3 of 4 could not be read"
+    tab.on_tab_hidden()
+
+
+def test_full_frames_come_back_when_the_file_returns(tmp_path):
+    # Finding 3: a failed re-seek no longer pins 1x to averages.
+    tab, clock, gif = _built_tab(tmp_path, budget=64 * 10)     # stride 4
+    tab._close_gif()
+    away = gif.with_suffix(".away")
+    gif.rename(away)                           # briefly unavailable
+    tab._on_scrub(21)
+    tab._advance_gif()
+    tab._seek_box["thread"].join(5)
+    tab._advance_gif()
+    assert tab._stream_failed and tab._error is None
+    away.rename(gif)
+    tab._gif_animate_var.set(True)
+    tab._on_animate_toggle()                   # Play retries the file
+    assert not tab._stream_failed
+    tab._advance_gif()
+    deadline = time.time() + 5
+    while "im" not in tab._seek_box and time.time() < deadline:
+        time.sleep(0.01)
+    tab._advance_gif()
+    assert tab._gif_im is not None and not tab._showing_cache
+    assert tab._gif_im.tell() == tab._gif_index
+    tab.on_tab_hidden()
+
+
+def test_a_decode_error_while_reseeking_is_an_error(tmp_path, monkeypatch):
+    import calliope.tabs.qc.tab as qct
+    tab, clock, gif = _built_tab(tmp_path, budget=64 * 10)
+    tab._close_gif()
+    tab._gif_animate_var.set(True)
+    tab._start_playback()
+    real_open = qct.Image.open
+
+    def bad_open(p):
+        im = real_open(p)
+        def seek(i):
+            raise OSError("broken frame")
+        im.seek = seek
+        return im
+
+    monkeypatch.setattr(qct.Image, "open", bad_open)
+    tab._on_scrub(21)
+    tab._advance_gif()
+    tab._seek_box["thread"].join(5)
+    tab._advance_gif()
+    assert tab.gif_status.get().startswith("GIF decode error: broken frame")
+    assert tab._gif_job is None and not tab._stream_failed
+
+
+def test_a_later_failure_does_not_replace_the_first_error(tmp_path, monkeypatch):
+    # Finding 4: the scrubber still works after an error; a render failure
+    # there must not overwrite the original cause.
+    import calliope.tabs.qc.tab as qct
+    tab, clock, gif = _built_tab(tmp_path)
+    tab._fail("GIF decode error: first")
+
+    def bad_photo(_frame):
+        raise RuntimeError("later")
+
+    monkeypatch.setattr(qct.ImageTk, "PhotoImage", bad_photo)
+    tab._on_scrub(5)
+    assert tab.gif_status.get().startswith("GIF decode error: first")
+    assert "later" not in tab.gif_status.get()
+    tab.on_tab_hidden()
+
+
+def test_showing_the_tab_after_the_gif_vanished_says_so(tmp_path):
+    # Finding 5: no "Pause"/"Playing" with no clock behind it.
+    gif = _write_artefact_gif(tmp_path / "qc.gif", 40)
+    tab, _clock = _make_tab(animate=True)
+    tab._play_btn = _Btn()
+    tab._load_gif(gif)
+    tab.on_tab_hidden()                        # cache pass cancelled, handle closed
+    gif.unlink()
+    tab.on_tab_shown()
+    assert tab.gif_status.get() == "GIF missing."
+    assert tab._gif_job is None and tab._play_btn.text == "Play"
+    assert not tab._gif_animate_var.get()
