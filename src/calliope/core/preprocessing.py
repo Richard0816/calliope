@@ -302,23 +302,26 @@ def shift_tiff_to_uint16(
             n_frames=int(data.shape[0]),
         )
     except MemoryError as e:
-        # Slow path: very large recordings (10+ GB raw) won't fit in
-        # RAM. Drop down to a two-pass streaming version that scans
-        # for the global min in pass 1 and writes the shifted output
-        # one TIFF page at a time in pass 2. Mean + QC samples are
-        # accumulated during pass 2 so we don't re-read the output.
-        _log(f"[shift] in-RAM path won't fit ({e}); "
-             "using streaming shift")
-        mean, qc_frames, n_pages = _shift_tiff_streaming(
-            src_tiff, dst_tiff,
-            progress_cb=_log,
-            qc_downsample_t=qc_step,
-            qc_max_frames=qc_max_frames,
-        )
-        return ShiftResult(
-            mean=mean, qc_frames=qc_frames,
-            n_frames=int(n_pages),
-        )
+        oom = str(e)
+    # Slow path: very large recordings (10+ GB raw) won't fit in
+    # RAM. Drop down to a two-pass streaming version that scans
+    # for the global min in pass 1 and writes the shifted output
+    # one TIFF page at a time in pass 2. Mean + QC samples are
+    # accumulated during pass 2 so we don't re-read the output.
+    # Outside the handler (its traceback would pin the failed
+    # allocations) and with the in-RAM stack dropped.
+    data = None
+    _log(f"[shift] in-RAM path won't fit ({oom}); using streaming shift")
+    mean, qc_frames, n_pages = _shift_tiff_streaming(
+        src_tiff, dst_tiff,
+        progress_cb=_log,
+        qc_downsample_t=qc_step,
+        qc_max_frames=qc_max_frames,
+    )
+    return ShiftResult(
+        mean=mean, qc_frames=qc_frames,
+        n_frames=int(n_pages),
+    )
 
 
 def _shift_tiff_streaming(

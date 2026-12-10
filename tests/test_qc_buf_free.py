@@ -209,3 +209,20 @@ def test_block_mean_at_uint32_limit_does_not_wrap():
     # the uint32 bound itself: 65,536 frames of 65,535 plus rounding
     total = np.uint32(65535) * np.uint32(65536)
     assert int(total) + 32768 < 2**32
+
+
+def test_in_ram_memoryerror_falls_back_to_streaming_outside_the_handler(tmp_path, monkeypatch):
+    src = _raw(tmp_path / "raw.tif", 12, seed=3)
+    def no_room(*_a, **_k):
+        raise MemoryError("no room")
+    monkeypatch.setattr(pp, "_qc_block_means", no_room)
+    seen = {}
+    real = pp._shift_tiff_streaming
+    def streaming(*a, **k):
+        import sys
+        seen["in_handler"] = sys.exc_info()[0] is not None
+        return real(*a, **k)
+    monkeypatch.setattr(pp, "_shift_tiff_streaming", streaming)
+    r = pp.shift_tiff_to_uint16(src, tmp_path / "out.tif", qc_downsample_t=4)
+    assert seen == {"in_handler": False}
+    assert r.n_frames == 12 and len(r.qc_frames) == 3

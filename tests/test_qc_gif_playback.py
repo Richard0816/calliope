@@ -80,6 +80,7 @@ def _make_tab(animate: bool = True) -> tuple[QcTab, _FakeAfter]:
     obj._gif_animate_var = tk.BooleanVar(master=_ROOT, value=animate)
     obj.gif_status = tk.StringVar(master=_ROOT, value="")
     obj.gif_label = ttk.Label(_ROOT)
+    obj._visible = True                # as if Tab 2 is on screen
     return obj, clock
 
 
@@ -372,7 +373,7 @@ def test_reseek_failure_falls_back_to_cache_instead_of_waiting(tmp_path):
     tab._advance_gif()                         # then plays cached frames
     assert tab._stream_failed and tab._seek_box is None
     assert "file unavailable, showing 4-frame averages" in tab.gif_status.get()
-    assert "play every frame" not in tab.gif_status.get()
+    assert "show full frames" not in tab.gif_status.get()
     assert tab._gif_index == 25
 
 
@@ -422,3 +423,45 @@ def test_finished_cache_plays_after_hide_without_the_file(tmp_path):
     assert tab._gif_job is not None
     tab._advance_gif()
     assert tab._gif_index == 8
+
+
+def test_hidden_tab_defers_the_cache_pass_until_shown(tmp_path):
+    # A batch run loads every recording into Tab 2 without showing it: no
+    # background pass then; it starts when the tab is shown.
+    gif = _write_artefact_gif(tmp_path / "qc.gif", 12)
+    tab, _clock = _make_tab(animate=False)
+    tab._visible = False
+    tab._load_gif(gif)
+    assert tab._cache_thread is None and tab._cache_box is None
+    tab.on_tab_shown()
+    assert tab._cache_thread is not None
+    tab._cache_thread.join(5)
+    tab._poll_cache()
+    assert tab._cache is not None and tab._cache[2] == 12
+    tab.on_tab_hidden()
+
+
+def test_destroy_stops_workers_and_releases_the_gif(tmp_path, monkeypatch):
+    # Opening another run destroys the tab without hiding it first.
+    import customtkinter as ctk
+    monkeypatch.setattr(ctk.CTkFrame, "destroy", lambda self: None)
+    gif = _write_artefact_gif(tmp_path / "qc.gif", 40)
+    tab, _clock = _make_tab(animate=True)
+    tab._load_gif(gif)
+    stop = tab._cache_stop
+    tab.destroy()
+    assert stop.is_set() and tab._cache_thread is None
+    assert tab._gif_im is None and tab._gif_job is None
+    gif.unlink()                       # nothing holds the file open
+
+
+def test_frame_decode_error_is_reported_not_raised(tmp_path):
+    gif = _write_gif(tmp_path / "qc.gif", 5)
+    tab, _clock = _make_tab(animate=False)
+    tab._load_gif(gif)
+    def boom():
+        raise OSError("image file is truncated")
+    tab._gif_im.copy = boom
+    assert tab._show_frame(1) is False
+    assert "GIF decode error: image file is truncated" in tab.gif_status.get()
+    tab.on_tab_hidden()

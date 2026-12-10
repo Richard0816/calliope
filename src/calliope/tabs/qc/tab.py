@@ -122,6 +122,7 @@ class QcTab(ctk.CTkFrame):
     _showing_cache = False    # last painted frame came from the cache
     _play_btn = None
     _slider = None
+    _visible = False          # between on_tab_shown and on_tab_hidden
 
     def __init__(self, master, state: AppState) -> None:
         super().__init__(master, fg_color="transparent")
@@ -330,7 +331,11 @@ class QcTab(ctk.CTkFrame):
             self._close_gif()
             return
 
-        self._start_cache_build(gif_path)
+        # Only while the tab is on screen: a batch run never shows Tab 2,
+        # and a hidden tab's pass would compete with the next stage.
+        # on_tab_shown starts it otherwise.
+        if self._visible:
+            self._start_cache_build(gif_path)
         if self._gif_animate_var.get():
             self._start_playback()
         else:
@@ -375,7 +380,12 @@ class QcTab(ctk.CTkFrame):
         if not paint:
             return True
         self._showing_cache = False
-        return self._paint(self._gif_im.copy())
+        try:
+            frame = self._gif_im.copy()   # decodes; a truncated GIF fails here
+        except Exception as e:  # noqa: BLE001 - reported in the status line
+            self.gif_status.set(f"GIF decode error: {e}")
+            return False
+        return self._paint(frame)
 
     def _paint(self, frame: Image.Image) -> bool:
         """Put one PIL frame on the label."""
@@ -442,7 +452,7 @@ class QcTab(ctk.CTkFrame):
             text += f" - file unavailable, showing {c[1]}-frame averages"
         elif self._showing_cache and c[1] > 1:  # stride 1 = real frames
             text += (f" - showing {c[1]}-frame averages "
-                     f"(speeds below {c[1]}x play every frame)")
+                     f"(speeds below {c[1]}x show full frames)")
         return text
 
     def _paint_cached(self) -> None:
@@ -637,6 +647,7 @@ class QcTab(ctk.CTkFrame):
         Stops the clock and releases the file handle (drops the OS lock).
         The last frame stays on screen; ``on_tab_shown`` reopens lazily.
         """
+        self._visible = False
         self._stop_playback()
         self._close_gif()
         self._cancel_seek()
@@ -651,6 +662,7 @@ class QcTab(ctk.CTkFrame):
         a cancelled scrubber pass); if playing, resume from the cache or
         reopen the GIF from ``self._gif_path``.
         """
+        self._visible = True
         have_file = self._gif_path is not None and self._gif_path.exists()
         if not self._gif_animate_var.get():
             if self._cache is None and self._cache_box is None and have_file:
@@ -662,6 +674,15 @@ class QcTab(ctk.CTkFrame):
             self._start_playback()
         elif self._gif_path is not None and self._gif_path.exists():
             self._load_gif(self._gif_path)
+
+    def destroy(self) -> None:
+        """Opening another run rebuilds the tabs without hiding this one
+        first: stop the clock and the worker threads, release the GIF."""
+        try:
+            self.on_tab_hidden()
+        except Exception:  # noqa: BLE001 - tearing down regardless
+            pass
+        super().destroy()
 
     # -- Mean image plot ----------------------------------------------------
 
