@@ -226,3 +226,31 @@ def test_in_ram_memoryerror_falls_back_to_streaming_outside_the_handler(tmp_path
     r = pp.shift_tiff_to_uint16(src, tmp_path / "out.tif", qc_downsample_t=4)
     assert seen == {"in_handler": False}
     assert r.n_frames == 12 and len(r.qc_frames) == 3
+
+
+def test_late_memoryerror_frees_the_qc_stack_before_streaming(tmp_path, monkeypatch):
+    # An OOM while writing the shifted TIFF (after the QC frames exist) must
+    # not carry the in-RAM QC stack into the streaming fallback.
+    import gc
+    import weakref
+    src = _raw(tmp_path / "raw.tif", 12, seed=4)
+    refs = []
+    real_means = pp._qc_block_means
+    def means(*a, **k):
+        out = real_means(*a, **k)
+        refs.append(weakref.ref(out))
+        return out
+    monkeypatch.setattr(pp, "_qc_block_means", means)
+    def no_room(*_a, **_k):
+        raise MemoryError("no room to write")
+    monkeypatch.setattr(pp.tifffile, "imwrite", no_room)
+    real_stream = pp._shift_tiff_streaming
+    alive = {}
+    def streaming(*a, **k):
+        gc.collect()
+        alive["qc"] = refs[0]() is not None
+        return real_stream(*a, **k)
+    monkeypatch.setattr(pp, "_shift_tiff_streaming", streaming)
+    r = pp.shift_tiff_to_uint16(src, tmp_path / "out.tif", qc_downsample_t=4)
+    assert len(refs) == 1 and alive == {"qc": False}
+    assert r.n_frames == 12 and len(r.qc_frames) == 3

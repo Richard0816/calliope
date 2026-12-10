@@ -310,7 +310,7 @@ def shift_tiff_to_uint16(
     # accumulated during pass 2 so we don't re-read the output.
     # Outside the handler (its traceback would pin the failed
     # allocations) and with the in-RAM stack dropped.
-    data = None
+    data = qc_frames = None
     _log(f"[shift] in-RAM path won't fit ({oom}); using streaming shift")
     mean, qc_frames, n_pages = _shift_tiff_streaming(
         src_tiff, dst_tiff,

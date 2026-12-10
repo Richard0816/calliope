@@ -327,7 +327,8 @@ class QcTab(ctk.CTkFrame):
 
         # Paint frame 0 up front so something is visible even while paused.
         if not self._show_frame(0):
-            self.gif_status.set("GIF has no frames.")
+            if "error" not in self.gif_status.get():   # keep a decode error
+                self.gif_status.set("GIF has no frames.")
             self._close_gif()
             return
 
@@ -416,7 +417,9 @@ class QcTab(ctk.CTkFrame):
             step = self._speed if c is not None else min(self._speed, self.STREAM_MAX_SPEED)
             for _ in range(step - 1):
                 self._show_frame(self._gif_index + 1, paint=False)
-            self._show_frame(self._gif_index + 1)
+            if not self._show_frame(self._gif_index + 1):
+                self._gif_job = None    # keep the decode error on screen
+                return
         elif c is not None and self._gif_path is not None and not self._stream_failed:
             # Slow speed after a scrub: the handle is elsewhere. Hold the
             # scrubbed frame while a thread walks a fresh handle there.

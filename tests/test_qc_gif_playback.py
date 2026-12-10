@@ -465,3 +465,27 @@ def test_frame_decode_error_is_reported_not_raised(tmp_path):
     assert tab._show_frame(1) is False
     assert "GIF decode error: image file is truncated" in tab.gif_status.get()
     tab.on_tab_hidden()
+
+
+def test_decode_error_during_playback_stays_on_screen(tmp_path):
+    gif = _write_gif(tmp_path / "qc.gif", 5)
+    tab, _clock = _make_tab(animate=True)
+    tab._load_gif(gif)
+    def boom():
+        raise OSError("image file is truncated")
+    tab._gif_im.copy = boom
+    tab._advance_gif()
+    assert tab.gif_status.get() == "GIF decode error: image file is truncated"
+    assert tab._gif_job is None                 # the clock stopped
+    tab.on_tab_hidden()
+
+
+def test_decode_error_on_first_frame_is_not_called_empty(tmp_path, monkeypatch):
+    from PIL import GifImagePlugin
+    gif = _write_gif(tmp_path / "qc.gif", 5)
+    def boom(self):
+        raise OSError("image file is truncated")
+    monkeypatch.setattr(GifImagePlugin.GifImageFile, "copy", boom)
+    tab, _clock = _make_tab(animate=True)
+    tab._load_gif(gif)
+    assert tab.gif_status.get() == "GIF decode error: image file is truncated"
