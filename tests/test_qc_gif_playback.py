@@ -489,3 +489,123 @@ def test_decode_error_on_first_frame_is_not_called_empty(tmp_path, monkeypatch):
     tab, _clock = _make_tab(animate=True)
     tab._load_gif(gif)
     assert tab.gif_status.get() == "GIF decode error: image file is truncated"
+
+
+# --- One status owner: an error is sticky until the next load -------------
+
+class _Btn:
+    def __init__(self):
+        self.text = None
+
+    def configure(self, **kw):
+        self.text = kw.get("text", self.text)
+
+
+def _truncate_after(tab, n_ok):
+    """Make frame decodes fail after ``n_ok`` successful copies."""
+    real = tab._gif_im.copy
+    calls = {"n": 0}
+    def copy():
+        calls["n"] += 1
+        if calls["n"] > n_ok:
+            raise OSError("image file is truncated")
+        return real()
+    tab._gif_im.copy = copy
+
+
+def test_cache_poll_keeps_a_decode_error(tmp_path):
+    # Finding 1: a decode error before the first cache poll must survive the
+    # poll, whether the pass is still running, finished, or failed.
+    gif = _write_artefact_gif(tmp_path / "qc.gif", 40)
+    tab, _clock = _make_tab(animate=True)
+    tab._load_gif(gif)
+    assert tab._cache_box is not None              # pass running
+    _truncate_after(tab, 0)
+    tab._advance_gif()
+    err = "GIF decode error: image file is truncated"
+    assert tab.gif_status.get() == err
+    tab._poll_cache()                              # may still be running
+    assert tab.gif_status.get().startswith(err)
+    tab._cache_thread.join(5)
+    tab._poll_cache()                              # finished: scrubber works
+    assert tab._cache is not None
+    assert tab.gif_status.get().startswith(err)
+    assert "Paused" not in tab.gif_status.get()
+    tab._cache = None                              # and a failed pass
+    tab._cache_box = {"n": 3, "error": "disk gone"}
+    tab._poll_cache()
+    assert tab.gif_status.get() == err
+    tab.on_tab_hidden()
+
+
+def test_error_on_a_skipped_frame_stops_playback(tmp_path):
+    # Finding 2: at 4x the three skipped frames are decoded unpainted; an
+    # error there must stop playback, not be overwritten by "Playing".
+    gif = _write_gif(tmp_path / "qc.gif", 12)
+    tab, _clock = _make_tab(animate=True)
+    tab._visible = False                           # no cache: streaming only
+    tab._load_gif(gif)
+    tab._speed = 4
+    real_seek = tab._gif_im.seek
+    failed = {"n": 0}
+    def seek(i):
+        if i == 2 and not failed["n"]:
+            failed["n"] = 1
+            raise OSError("broken frame 2")
+        return real_seek(i)
+    tab._gif_im.seek = seek
+    tab._advance_gif()
+    assert tab.gif_status.get() == "GIF decode error: broken frame 2"
+    assert tab._gif_job is None
+    tab._advance_gif()                             # a stray tick changes nothing
+    assert tab.gif_status.get() == "GIF decode error: broken frame 2"
+    assert tab._gif_job is None
+
+
+def test_error_puts_play_pause_in_a_consistent_stopped_state(tmp_path):
+    # Finding 3: after an error the button says Play, showing the tab again
+    # does not restart playback, and pressing Play keeps the error.
+    gif = _write_gif(tmp_path / "qc.gif", 6)
+    tab, _clock = _make_tab(animate=True)
+    tab._play_btn = _Btn()
+    tab._visible = False
+    tab._load_gif(gif)
+    assert tab._play_btn.text == "Pause"
+    _truncate_after(tab, 0)
+    tab._advance_gif()
+    assert tab._gif_animate_var.get() is False and tab._play_btn.text == "Play"
+    tab.on_tab_hidden()
+    tab.on_tab_shown()
+    assert tab._gif_job is None
+    tab._on_play_button()
+    assert tab._gif_job is None and tab._play_btn.text == "Play"
+    assert tab.gif_status.get() == "GIF decode error: image file is truncated"
+
+
+def test_a_new_load_clears_the_previous_error(tmp_path, monkeypatch):
+    # Finding 4: a GIF that fails at seek(0) reports its own reason, not the
+    # previous recording's error; a good GIF then plays normally.
+    tab, _clock = _make_tab(animate=True)
+    tab._load_gif(tmp_path / "gone.gif")
+    assert tab.gif_status.get() == "GIF missing."
+
+    class _NoFrames:
+        def seek(self, i):
+            raise EOFError
+        def close(self):
+            pass
+    bad = tmp_path / "bad.gif"
+    bad.write_bytes(b"x")
+    import calliope.tabs.qc.tab as qct
+    real_open = qct.Image.open
+    monkeypatch.setattr(qct.Image, "open", lambda p: _NoFrames())
+    tab._load_gif(bad)
+    assert tab.gif_status.get() == "GIF has no frames."
+    monkeypatch.setattr(qct.Image, "open", real_open)
+
+    tab._gif_animate_var.set(True)
+    tab._load_gif(_write_gif(tmp_path / "qc.gif", 5))
+    assert tab._error is None and tab._gif_job is not None
+    assert tab.gif_status.get().startswith("Playing - frame 1/")
+    tab.on_tab_hidden()
+

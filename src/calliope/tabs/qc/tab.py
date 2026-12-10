@@ -123,6 +123,10 @@ class QcTab(ctk.CTkFrame):
     _play_btn = None
     _slider = None
     _visible = False          # between on_tab_shown and on_tab_hidden
+    # Status line: ``_render_status`` is its only writer. An error (set via
+    # ``_fail``) is sticky until the next ``_load_gif`` and stops playback.
+    _error = None             # str while the viewer is in an error state
+    _cache_error = None       # why the scrubber could not be built
 
     def __init__(self, master, state: AppState) -> None:
         super().__init__(master, fg_color="transparent")
@@ -312,24 +316,23 @@ class QcTab(ctk.CTkFrame):
         self._gif_n_frames = 0
         self._gif_path = gif_path
         self._stream_failed = False
+        self._error = self._cache_error = None   # a new load clears errors
         self._sync_play_button()
 
         if not gif_path.exists():
-            self.gif_status.set("GIF missing.")
+            self._fail("GIF missing.")
             return
 
         try:
             self._gif_im = Image.open(str(gif_path))
         except Exception as e:
             self._gif_im = None
-            self.gif_status.set(f"GIF load error: {e}")
+            self._fail(f"GIF load error: {e}")
             return
 
         # Paint frame 0 up front so something is visible even while paused.
         if not self._show_frame(0):
-            if "error" not in self.gif_status.get():   # keep a decode error
-                self.gif_status.set("GIF has no frames.")
-            self._close_gif()
+            self._close_gif()           # _show_frame has reported why
             return
 
         # Only while the tab is on screen: a batch run never shows Tab 2,
@@ -340,7 +343,7 @@ class QcTab(ctk.CTkFrame):
         if self._gif_animate_var.get():
             self._start_playback()
         else:
-            self.gif_status.set("Paused - " + self._frame_text())
+            self._render_status()
 
     def _close_gif(self) -> None:
         """Release the open Pillow handle so the OS file lock is dropped.
@@ -357,25 +360,29 @@ class QcTab(ctk.CTkFrame):
 
         Seeks only ever advance by one or wrap to 0, so Pillow composites
         palette/disposal frames correctly. Returns ``False`` if the frame
-        can't be decoded (e.g. an empty GIF). Updates ``self._gif_index``
-        and learns ``self._gif_n_frames`` the first time we run off the end.
+        can't be decoded (e.g. an empty GIF), after reporting why through
+        ``_fail``. Updates ``self._gif_index`` and learns
+        ``self._gif_n_frames`` the first time we run off the end.
         """
         if self._gif_im is None:
+            self._fail("GIF is not open.")
             return False
         try:
             self._gif_im.seek(index)
         except EOFError:
             # Ran past the last frame: remember the length and wrap to 0.
             if index == 0:
+                self._fail("GIF has no frames.")
                 return False
             self._gif_n_frames = index
             index = 0
             try:
                 self._gif_im.seek(0)
-            except (EOFError, OSError):
+            except (EOFError, OSError) as e:
+                self._fail(f"GIF decode error: {e}")
                 return False
-        except OSError as e:
-            self.gif_status.set(f"GIF decode error: {e}")
+        except Exception as e:  # noqa: BLE001 - reported in the status line
+            self._fail(f"GIF decode error: {e}")
             return False
         self._gif_index = index
         if not paint:
@@ -384,7 +391,7 @@ class QcTab(ctk.CTkFrame):
         try:
             frame = self._gif_im.copy()   # decodes; a truncated GIF fails here
         except Exception as e:  # noqa: BLE001 - reported in the status line
-            self.gif_status.set(f"GIF decode error: {e}")
+            self._fail(f"GIF decode error: {e}")
             return False
         return self._paint(frame)
 
@@ -392,8 +399,8 @@ class QcTab(ctk.CTkFrame):
         """Put one PIL frame on the label."""
         try:
             photo = ImageTk.PhotoImage(frame)
-        except Exception as e:
-            self.gif_status.set(f"GIF render error: {e}")
+        except Exception as e:  # noqa: BLE001 - reported in the status line
+            self._fail(f"GIF render error: {e}")
             return False
         self._gif_photo = photo
         self.gif_label.configure(image=photo)
@@ -416,10 +423,10 @@ class QcTab(ctk.CTkFrame):
             # decoded but not painted.
             step = self._speed if c is not None else min(self._speed, self.STREAM_MAX_SPEED)
             for _ in range(step - 1):
-                self._show_frame(self._gif_index + 1, paint=False)
-            if not self._show_frame(self._gif_index + 1):
-                self._gif_job = None    # keep the decode error on screen
-                return
+                if not self._show_frame(self._gif_index + 1, paint=False):
+                    break
+            else:
+                self._show_frame(self._gif_index + 1)
         elif c is not None and self._gif_path is not None and not self._stream_failed:
             # Slow speed after a scrub: the handle is elsewhere. Hold the
             # scrubbed frame while a thread walks a fresh handle there.
@@ -433,12 +440,36 @@ class QcTab(ctk.CTkFrame):
         else:
             self._gif_job = None
             return
-        self.gif_status.set("Playing - " + self._frame_text() + note)
         if self._slider is not None and c is not None:
             self._slider.set(self._gif_index)
+        if self._error is not None:
+            return                      # _fail stopped the clock and said why
         self._gif_job = self.after(self.FRAME_MS, self._advance_gif)
+        self._render_status(note)
 
     # -- Fast review: speed, scrubbing, background cache -------------------
+
+    def _render_status(self, note: str = "") -> None:
+        """The only writer of the status line: the error if there is one
+        (sticky until the next load), else Playing/Paused and the frame."""
+        if self._error is not None:
+            text = self._error
+            if self._cache is not None:            # the scrubber still works
+                text += " - " + self._frame_text()
+        else:
+            state = "Playing - " if self._gif_job is not None else "Paused - "
+            text = state + self._frame_text() + note
+        self.gif_status.set(text)
+
+    def _fail(self, msg: str) -> None:
+        """Enter the error state: stop playback, show Play, keep ``msg``
+        on the status line until the next ``_load_gif``."""
+        self._error = msg
+        self._stop_playback()
+        if self._gif_animate_var.get():
+            self._gif_animate_var.set(False)
+        self._sync_play_button()
+        self._render_status()
 
     def _frame_text(self) -> str:
         """``frame i/N - 4x`` plus what the viewer is showing."""
@@ -456,6 +487,8 @@ class QcTab(ctk.CTkFrame):
         elif self._showing_cache and c[1] > 1:  # stride 1 = real frames
             text += (f" - showing {c[1]}-frame averages "
                      f"(speeds below {c[1]}x show full frames)")
+        if c is None and self._cache_box is None and self._cache_error:
+            text += f" - scrubber unavailable: {self._cache_error}"
         return text
 
     def _paint_cached(self) -> None:
@@ -474,7 +507,7 @@ class QcTab(ctk.CTkFrame):
     def _on_speed(self, value) -> None:
         self._speed = int(str(value).rstrip("x"))
         if self._gif_job is None and (self._gif_im is not None or self._cache is not None):
-            self.gif_status.set("Paused - " + self._frame_text())
+            self._render_status()
 
     def _on_scrub(self, value) -> None:
         """Slider moved: jump to that frame (from the cache, instantly)."""
@@ -482,14 +515,14 @@ class QcTab(ctk.CTkFrame):
             return
         self._gif_index = int(round(float(value))) % self._cache[2]
         self._paint_cached()
-        state = "Playing - " if self._gif_job is not None else "Paused - "
-        self.gif_status.set(state + self._frame_text())
+        self._render_status()
 
     def _start_cache_build(self, gif_path: Path) -> None:
         """One background pass over the GIF -> ``self._cache`` (see the
         module docstring). The thread only fills ``box``; ``_poll_cache``
         picks it up on the Tk thread."""
         self._cancel_cache_build()
+        self._cache_error = None
         box: dict = {"n": 0}
         stop = threading.Event()
 
@@ -513,13 +546,14 @@ class QcTab(ctk.CTkFrame):
             return
         if "result" not in box and "error" not in box:
             if self._gif_job is None:
-                self.gif_status.set("Paused - " + self._frame_text())
+                self._render_status()       # progress; keeps an error
             self._cache_poll_job = self.after(self.CACHE_POLL_MS, self._poll_cache)
             return
         self._cache_box = self._cache_stop = self._cache_thread = None
         if "error" in box or box["result"] is None:
-            self.gif_status.set("Scrubber unavailable: " + box.get("error", "cancelled")
-                                + " (playback still works)")
+            self._cache_error = box.get("error", "cancelled")
+            if self._gif_job is None:
+                self._render_status()
             return
         self._cache = box["result"]
         n = self._cache[2]
@@ -528,7 +562,7 @@ class QcTab(ctk.CTkFrame):
                                    number_of_steps=max(1, n - 1), state="normal")
             self._slider.set(self._gif_index)
         if self._gif_job is None:
-            self.gif_status.set("Paused - " + self._frame_text())
+            self._render_status()
 
     def _cancel_cache_build(self) -> None:
         if self._cache_stop is not None:
@@ -607,11 +641,11 @@ class QcTab(ctk.CTkFrame):
     def _start_playback(self) -> None:
         """Arm the frame clock. Idempotent -- cancels any pending tick
         first, so on_tab_shown + a toggle can never spawn two loops."""
-        if self._gif_im is None and self._cache is None:
+        if self._error is not None or (self._gif_im is None and self._cache is None):
             return
         self._stop_playback()
-        self.gif_status.set("Playing - " + self._frame_text())
         self._gif_job = self.after(self.FRAME_MS, self._advance_gif)
+        self._render_status()
 
     def _stop_playback(self) -> None:
         """Cancel any pending frame tick. Safe to call repeatedly."""
@@ -630,19 +664,23 @@ class QcTab(ctk.CTkFrame):
         can't.
         """
         self._sync_play_button()
+        if self._gif_animate_var.get() and self._error is not None:
+            # Sticky until the next load: Play stays off, the error stays.
+            self._gif_animate_var.set(False)
+            self._sync_play_button()
+            self._render_status()
+            return
         if self._gif_animate_var.get():
             if self._gif_im is not None or self._cache is not None:
                 self._start_playback()
             elif self._gif_path is not None and self._gif_path.exists():
                 self._load_gif(self._gif_path)
             else:
-                self._stop_playback()
-                self.gif_status.set(
-                    "Can't play - no QC movie loaded. Run or reload a "
-                    "recording first.")
+                self._fail("Can't play - no QC movie loaded. Run or reload "
+                           "a recording first.")
         else:
             self._stop_playback()
-            self.gif_status.set("Paused - " + self._frame_text())
+            self._render_status()
 
     def on_tab_hidden(self) -> None:
         """Called by ``PipelineApp`` when the user switches off this tab.
