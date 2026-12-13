@@ -96,7 +96,7 @@ import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 # ``ImageTk.PhotoImage`` is Pillow's bridge into a Tk-displayable
 # image. Each animation frame becomes one PhotoImage.
-from PIL import Image, ImageTk
+from PIL import Image, ImageTk, UnidentifiedImageError
 
 from . import logic as preprocessing
 from .logic import PreprocessResult
@@ -224,6 +224,7 @@ class QcTab(ctk.CTkFrame):
         self._play_btn = ctk.CTkButton(toggle_row, text="Pause", width=70,
                                        command=self._on_play_button)
         self._play_btn.pack(side="left")
+        self._sync_play_button()        # "Play" until something is loaded
         ctk.CTkLabel(toggle_row, text="Speed").pack(side="left", padx=(12, 4))
         speed = ctk.CTkSegmentedButton(
             toggle_row, values=[f"{v}x" for v in self.SPEEDS],
@@ -432,16 +433,19 @@ class QcTab(ctk.CTkFrame):
 
     def _check_end(self, index: int) -> bool:
         """Seeking GIF frame ``index`` hit EOF: the real end only if the file
-        holds exactly ``index`` frames; a truncated file goes to ``_fail``."""
+        ends with its end marker and (once the cache has counted them) holds
+        exactly ``index`` frames; a truncated file goes to ``_fail``. Reads
+        one byte, so it never stalls the Tk thread."""
         if self._gif_n_gif is None:
             try:
-                self._gif_n_gif = preprocessing.gif_frame_count(self._gif_path)
+                preprocessing.check_gif_end(self._gif_path)
             except preprocessing.GifTruncatedError as e:
                 self._fail(f"GIF is truncated: {e}")
                 return False
             except Exception as e:  # noqa: BLE001 - reported in the status line
                 self._fail(f"GIF unreadable: {e}")
                 return False
+            self._gif_n_gif = index
         if self._gif_n_gif != index:
             self._fail(f"GIF is truncated: frame {index + 1} of "
                        f"{self._gif_n_gif} could not be read")
@@ -506,7 +510,7 @@ class QcTab(ctk.CTkFrame):
         elif c is not None:
             # The file could not be re-read (moved or deleted): keep going
             # on the cached frames rather than waiting forever.
-            self._gif_index = (self._gif_index + max(self._speed, c[1])) % c[2]
+            self._gif_index = (self._gif_index + self._speed) % c[2]
             self._paint_cached()
         else:
             self._gif_job = None
@@ -570,13 +574,17 @@ class QcTab(ctk.CTkFrame):
         self._showing_cache = True
         self._paint(Image.fromarray(frames[min(g // stride, len(frames) - 1)]))
 
+    def _playing_shown(self) -> bool:
+        # Animate on (playback, or autoplay on the next load) AND a movie loaded.
+        return bool(self._gif_animate_var.get()) and self._gif_path is not None
+
     def _on_play_button(self) -> None:
-        self._gif_animate_var.set(not self._gif_animate_var.get())
+        self._gif_animate_var.set(not self._playing_shown())
         self._on_animate_toggle()
 
     def _sync_play_button(self) -> None:
         if self._play_btn is not None:
-            self._play_btn.configure(text="Pause" if self._gif_animate_var.get() else "Play")
+            self._play_btn.configure(text="Pause" if self._playing_shown() else "Play")
 
     def _on_speed(self, value) -> None:
         self._speed = int(str(value).rstrip("x"))
@@ -675,13 +683,13 @@ class QcTab(ctk.CTkFrame):
         if box is not None and box["target"] == target:
             if "error" in box:
                 self._seek_box = None
-                if box.get("opened"):
-                    # The file is there but a frame failed: a real error.
-                    self._fail(f"GIF decode error: {box['error']}")
-                else:
-                    # The file is unavailable: play the cache until the
-                    # next Play or tab show retries.
+                if box.get("unavailable"):
+                    # The file can't be opened (moved, locked, drive gone):
+                    # play the cache until the next Play or tab show retries.
                     self._stream_failed = True
+                else:
+                    # The file is there but is not a readable GIF: an error.
+                    self._fail(f"GIF decode error: {box['error']}")
                 return False
             if "im" not in box:
                 return False
@@ -702,8 +710,13 @@ class QcTab(ctk.CTkFrame):
         def walk() -> None:
             im = None
             try:
-                im = Image.open(str(path))
-                box["opened"] = True
+                try:
+                    im = Image.open(str(path))
+                except OSError as e:
+                    # A corrupt file (UnidentifiedImageError) is an error,
+                    # not an unavailable one.
+                    box["unavailable"] = not isinstance(e, UnidentifiedImageError)
+                    raise
                 for i in range(1, g + 1):
                     if box["stop"].is_set():
                         break
@@ -809,6 +822,9 @@ class QcTab(ctk.CTkFrame):
         if not self._gif_animate_var.get():
             if self._cache is None and self._cache_box is None and have_file:
                 self._start_cache_build(self._gif_path)
+            elif (self._cache is None and self._gif_im is None
+                  and self._gif_path is not None and not have_file):
+                self._fail("GIF missing.")     # nothing left to show it from
             return
         if self._gif_im is not None and self._cache is None and self._cache_box is None:
             self._start_cache_build(self._gif_path)

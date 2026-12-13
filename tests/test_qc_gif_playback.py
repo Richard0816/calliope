@@ -374,7 +374,7 @@ def test_reseek_failure_falls_back_to_cache_instead_of_waiting(tmp_path):
     assert tab._stream_failed and tab._seek_box is None
     assert "file unavailable, showing 4-frame averages" in tab.gif_status.get()
     assert "show full frames" not in tab.gif_status.get()
-    assert tab._gif_index == 25
+    assert tab._gif_index == 22                 # 1x: one tick, not a stride
 
 
 def test_cancel_wins_race_with_late_handover(tmp_path):
@@ -711,13 +711,12 @@ def test_truncated_gif_fails_the_cache_pass_too(tmp_path):
     assert tab.gif_status.get() == "GIF is truncated: the file has no end marker"
 
 
-def test_end_of_file_short_of_the_frame_count_is_truncation(tmp_path, monkeypatch):
-    import calliope.tabs.qc.tab as qct
+def test_end_of_file_short_of_the_frame_count_is_truncation(tmp_path):
     gif = _write_gif(tmp_path / "qc.gif", 2)
-    monkeypatch.setattr(qct.preprocessing, "gif_frame_count", lambda p: 4)
     tab, _clock = _make_tab(animate=True)
     tab._visible = False
     tab._load_gif(gif)
+    tab._gif_n_gif = 4                         # as counted by a cache pass
     tab._advance_gif()
     tab._advance_gif()
     assert tab.gif_status.get() == "GIF is truncated: frame 3 of 4 could not be read"
@@ -802,3 +801,88 @@ def test_showing_the_tab_after_the_gif_vanished_says_so(tmp_path):
     assert tab.gif_status.get() == "GIF missing."
     assert tab._gif_job is None and tab._play_btn.text == "Play"
     assert not tab._gif_animate_var.get()
+
+
+# --- 1.0.4 review round 5 --------------------------------------------------
+
+def test_cache_weights_by_the_gifs_own_durations(tmp_path):
+    # Major 1: a long first frame must not flatten the weights.
+    gif = tmp_path / "w.gif"
+    black, white = Image.new("L", (8, 8), 0), Image.new("L", (8, 8), 255)
+    black.save(str(gif), save_all=True, append_images=[white], duration=[240, 60], loop=0)
+    frames, stride, n, off = build_preview_cache(gif, 64)          # one 2-frame block
+    assert stride == 2 and int(frames[0].max()) == 51               # (0*24 + 255*6) / 30
+
+
+def test_cache_pass_reads_the_file_once(tmp_path, monkeypatch):
+    # Major 3: no uncancellable second scan after the decode pass.
+    import calliope.tabs.qc.logic as qcl
+    gif = _write_artefact_gif(tmp_path / "a.gif", 12)
+    opened = []
+    real_open = qcl.Image.open
+    monkeypatch.setattr(qcl.Image, "open", lambda p, *a: opened.append(p) or real_open(p, *a))
+    assert build_preview_cache(gif, 10**6)[2] == 12
+    assert len(opened) == 1
+
+
+def test_wrapping_does_not_rescan_the_file(tmp_path, monkeypatch):
+    # Minor 7: the end check reads one byte; it never re-opens the GIF.
+    import calliope.tabs.qc.tab as qct
+    gif = _write_gif(tmp_path / "qc.gif", 3)
+    tab, _clock = _make_tab(animate=True)
+    tab._visible = False
+    tab._load_gif(gif)
+    def no_open(*a, **k):
+        raise AssertionError("re-opened the GIF")
+    monkeypatch.setattr(qct.Image, "open", no_open)
+    for _ in range(3):
+        tab._advance_gif()
+    assert tab._gif_index == 0 and tab._gif_n_frames == 3 and tab._error is None
+    tab.on_tab_hidden()
+
+
+def test_fallback_playback_keeps_the_chosen_speed(tmp_path):
+    # Minor 5: 1x on cached frames advances one tick, not a whole stride.
+    tab, clock, gif = _built_tab(tmp_path, budget=64 * 10)     # stride 4
+    tab._stream_failed = True
+    tab._close_gif()
+    tab._advance_gif()
+    assert tab._gif_index == 1
+
+
+def test_a_corrupt_file_at_reseek_is_an_error(tmp_path):
+    # Minor 6: a file replaced by garbage is not merely "unavailable".
+    tab, clock, gif = _built_tab(tmp_path, budget=64 * 10)
+    tab._close_gif()
+    gif.write_bytes(b"not a gif at all")
+    tab._on_scrub(21)
+    tab._advance_gif()
+    tab._seek_box["thread"].join(5)
+    tab._advance_gif()
+    assert tab.gif_status.get().startswith("GIF decode error:")
+    assert not tab._stream_failed
+
+
+def test_returning_paused_to_a_vanished_gif_says_so(tmp_path):
+    # Minor 8: the paused branch of on_tab_shown.
+    gif = _write_artefact_gif(tmp_path / "qc.gif", 40)
+    tab, _clock = _make_tab(animate=False)
+    tab._load_gif(gif)
+    tab.on_tab_hidden()                        # unfinished cache pass cancelled
+    gif.unlink()
+    tab.on_tab_shown()
+    assert tab.gif_status.get() == "GIF missing."
+
+
+def test_play_button_says_play_until_something_is_loaded(tmp_path):
+    # Minor 11: a fresh tab must not show Pause with nothing playing.
+    tab, _clock = _make_tab(animate=True)
+    tab._play_btn = _Btn()
+    tab._sync_play_button()
+    assert tab._play_btn.text == "Play"
+    tab._on_play_button()                      # nothing loaded: explains
+    assert "Can't play" in tab.gif_status.get() and tab._play_btn.text == "Play"
+    tab._gif_animate_var.set(True)
+    tab._load_gif(_write_gif(tmp_path / "qc.gif", 4))
+    assert tab._play_btn.text == "Pause" and tab._gif_job is not None
+    tab.on_tab_hidden()

@@ -21,7 +21,7 @@ from PIL import Image, ImageSequence
 from ...core.preprocessing import PreprocessResult, load_existing_preprocess
 
 __all__ = ["PreprocessResult", "load_existing_preprocess", "build_preview_cache",
-           "preview_budget_bytes", "gif_frame_count", "frame_units",
+           "preview_budget_bytes", "check_gif_end", "frame_units",
            "GifTruncatedError"]
 
 
@@ -32,11 +32,13 @@ class GifTruncatedError(ValueError):
     """The GIF file stops before its last frame."""
 
 
-def gif_frame_count(gif_path) -> int:
-    """Frame count of a complete GIF; ``GifTruncatedError`` if it is cut short.
+def check_gif_end(gif_path) -> None:
+    """Raise ``GifTruncatedError`` unless the GIF ends with its end marker.
 
-    Pillow reports a file cut between two frames as a clean end, so a
-    missing end-of-file marker (``;``) counts as truncated too.
+    Pillow reports a file cut between two frames as a clean end. A reader
+    that has just hit that end has already parsed every frame header there
+    is (``n_frames`` would re-parse the same ones), so the end marker
+    (``;``) is the one thing left to check.
     """
     with open(str(gif_path), "rb") as f:
         f.seek(0, 2)
@@ -45,11 +47,6 @@ def gif_frame_count(gif_path) -> int:
         f.seek(-1, 2)
         if f.read(1) != b";":
             raise GifTruncatedError("the file has no end marker")
-    try:
-        with Image.open(str(gif_path)) as im:
-            return im.n_frames
-    except Exception as e:  # noqa: BLE001 - any parse failure = unreadable tail
-        raise GifTruncatedError(str(e)) from e
 
 
 def frame_units(durations) -> np.ndarray:
@@ -58,6 +55,10 @@ def frame_units(durations) -> np.ndarray:
     Pillow merges identical consecutive frames into one frame with the
     summed duration, so a frame lasting ``k`` times the shortest duration
     stands for ``k`` frames. Missing/zero durations count as one.
+    Approximate: GIF stores hundredths of a second (67 ms is written as 60,
+    ten merged frames as 670), and if every frame is a merged run there is
+    no single-frame duration to measure, so a merged run can be off by
+    about one tick.
     """
     positive = [d for d in durations if d > 0]
     base = min(positive) if positive else 1
@@ -69,8 +70,8 @@ def build_preview_cache(gif_path, budget_bytes: int, stop=None, progress=None):
     """One sequential pass over a QC GIF -> frames for instant scrubbing.
 
     Returns ``(frames, stride, n_ticks, offsets)``. ``frames`` is a list of
-    uint8 arrays, each the duration-weighted MEAN (weights in multiples of
-    the first frame's duration) of ``stride`` consecutive
+    uint8 arrays, each the duration-weighted MEAN (weights = the GIF's own
+    centiseconds) of ``stride`` consecutive
     GIF frames (rounded to nearest), kept within ``budget_bytes`` (give or
     take the last frame). The stride starts at 1 and doubles (merging
     neighbour pairs in place) whenever the list would exceed the budget, so
@@ -87,18 +88,16 @@ def build_preview_cache(gif_path, budget_bytes: int, stop=None, progress=None):
     frames: list = []
     weights: list = []
     durations: list = []
-    stride, acc, w, k, n, d0 = 1, None, 0, 0, 0, 0
+    stride, acc, w, k, n = 1, None, 0, 0, 0
     with Image.open(str(gif_path)) as im:
         for n, fr in enumerate(ImageSequence.Iterator(im), 1):
             if stop is not None and stop.is_set():
                 return None
             d = int(fr.info.get("duration") or 0)
             durations.append(d)
-            d0 = d0 or d
-            wt = max(1, round(d / d0)) if d > 0 else 1   # usually 1: no multiply
+            wt = max(1, round(d / 10))       # GIF durations are centiseconds
             a = np.asarray(fr.convert("L"), dtype=np.uint32)
-            if wt != 1:
-                a *= wt
+            a *= wt
             acc = a if acc is None else acc + a
             w += wt
             k += 1
@@ -121,9 +120,7 @@ def build_preview_cache(gif_path, budget_bytes: int, stop=None, progress=None):
                 progress(n)
     if acc is not None:
         frames.append(((acc + w // 2) // w).astype(np.uint8))
-    total = gif_frame_count(gif_path)
-    if total != n:
-        raise GifTruncatedError(f"frame {n + 1} of {total} could not be read")
+    check_gif_end(gif_path)
     offsets = np.concatenate(([0], np.cumsum(frame_units(durations))))
     return frames, stride, int(offsets[-1]), offsets
 
