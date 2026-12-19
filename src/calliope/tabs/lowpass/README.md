@@ -174,7 +174,7 @@ order and refreshes when the dialog closes.
 
 | Setting (`key`) | Default | What it does | What it means to you |
 |---|---|---|---|
-| Filter type (`filter_type`) | `zero-phase` | Chooses `lowpass_zero_phase_1d` or `lowpass_causal_1d` for Compute and stamps `filter_kind` in `meta.json`. | Keep zero-phase for timing. Choose `causal` to reproduce older results; Tab 5 then switches its onset timing to match. |
+| Filter type (`filter_type`) | `zero-phase` | Chooses `lowpass_zero_phase_1d` or `lowpass_causal_1d` for Compute and stamps `filter_kind` in `meta.json`. | Keep zero-phase for timing. Choose `causal`, and set Tab 5's prominence percentile to 99, to reproduce older results; Tab 5 then switches its onset timing to match. |
 | Butterworth order (`filter_order`) | `2` | Passed as `order` to `butter(order, cutoff/nyq, btype='low', output='sos')` in `utils.lowpass_causal_1d`. Sets how many biquad second-order sections the SOS filter has: a Butterworth of order *n* rolls off at ≈ `6·n` dB/octave above the cutoff. The same `sos` is designed once and reused for every ROI in the Compute loop. | Raise it (3–4) for a sharper signal/noise split — frequencies just above the cutoff are attenuated harder, so high-frequency shot noise leaks through less. The cost: a steeper IIR has **longer group delay** and more ringing, so causal onset times shift later (the ≈ half-impulse-response lag in §3 grows) and sharp GCaMP8 transients can develop a small overshoot. Lower it to `1` for a very gentle, near-lag-free roll-off at the expense of letting more noise through. Order `2` is the validated default; only change it if the FFT elbow is unusually steep/shallow. Interacts with the cutoff: a higher order makes the cutoff *location* matter more. |
 
 ### Derivative

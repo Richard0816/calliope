@@ -16,8 +16,7 @@ Per-trace signal processing
     lowpass_zero_phase_1d
         Same Butterworth low-pass run forward + backward
         (``sosfiltfilt``) so the filtered trace lines up with the raw
-        in time. Visualization-only; never feed its output into the
-        event detector because it peeks at future samples.
+        in time. Tab 4's default; pair it with ``steepest_onsets``.
     sg_first_derivative_1d
         Estimate a 1-D trace's first time-derivative with a
         Savitzky-Golay polynomial fit. Lets us threshold on
@@ -591,9 +590,11 @@ def steepest_onsets(onsets, dt, lp, fps, min_rise_dff=0.0, backtrack_s=0.8):
     so its steepest point stays near the true onset, while the foot
     (:func:`refine_onsets`) comes out early. ``dt`` is the derivative of
     ``lp``. The search runs forward from the crossing until the rise ends
-    (``dt <= 0``), for at most ``backtrack_s``. A crossing where ``dt`` is not
-    yet positive (spks onsets) searches the whole window. ``min_rise_dff``
-    is the same gate as in :func:`refine_onsets`.
+    (``dt`` not positive, or NaN), for at most ``backtrack_s``. It only runs
+    forward because crossings are upward threshold crossings of ``dt``: an
+    earlier maximum on the same rise is a separate onset. A crossing where
+    ``dt`` is not positive stays where it is. ``min_rise_dff`` is the same
+    gate as in :func:`refine_onsets`.
 
     Returns unique, sorted frame indices.
     """
@@ -606,11 +607,10 @@ def steepest_onsets(onsets, dt, lp, fps, min_rise_dff=0.0, backtrack_s=0.8):
                 [c], lp, fps, min_rise_dff, backtrack_s).size:
             continue
         seg = np.asarray(dt[c:min(n, c + win + 1)])
-        if seg[0] > 0:
-            ended = np.flatnonzero(seg <= 0)
-            if ended.size:
-                seg = seg[:ended[0]]
-        out.append(c + int(np.argmax(seg)))
+        ended = np.flatnonzero(~(seg > 0))
+        if ended.size:
+            seg = seg[:ended[0]]
+        out.append(c + (int(np.argmax(seg)) if seg.size else 0))
     return np.unique(np.asarray(out, dtype=int))
 
 

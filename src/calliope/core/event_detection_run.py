@@ -492,10 +492,12 @@ def run_event_detection(
             # Place each crossing at the steepest point (zero-phase traces) or
             # the foot (causal traces) of its rise; optionally drop
             # sub-``min_rise_dff`` excursions (absolute dF/F, off by default).
+            # Deconvolved spikes carry no low-pass delay, so with a zero
+            # slope they keep their own time and only meet the gate.
             if onset_timing == "steepest rise":
                 onsets = core_utils.steepest_onsets(
                     onsets,
-                    np.gradient(lp_i) if onset_source == "spks" else src_i,
+                    np.zeros_like(lp_i) if onset_source == "spks" else src_i,
                     lp_i, fps, min_rise_dff=min_rise_dff,
                     backtrack_s=onset_backtrack_s)
             else:
@@ -545,8 +547,9 @@ def run_event_detection(
     # or half-max crossings on lightly filtered dF/F.
     # A (who took part) still comes from the onsets.
     dff_path = plane0 / "r0p7_filtered_dff.memmap.float32"
-    if (timing_method == "half-max"
-            and dff_path.exists() and A.size):
+    if not dff_path.exists():
+        timing_method = "first onset"       # reported in the returned dict
+    if timing_method == "half-max" and A.size:
         dff = np.memmap(str(dff_path), dtype="float32", mode="r",
                         shape=(T, N_kept_full))
         first_time = core_utils.half_max_first_times(

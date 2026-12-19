@@ -104,6 +104,8 @@ def compute_lowpass_and_dt(
     # Refuse an out-of-date filtered dF/F; remember which one we read.
     gen = generation.check_filtered(plane0)
     T, N = _load_kept_count_and_T(plane0)
+    if T < 9:
+        raise ValueError(f"Recording has {T} frames; the low-pass needs 9.")
     src = np.memmap(str(src_path), dtype="float32", mode="r", shape=(T, N))
 
     lp_path = plane0 / "r0p7_filtered_dff_lowpass.memmap.float32"
@@ -264,10 +266,8 @@ def render_lowpass_figures(
     yf = np.fft.rfft(pop_dff)
     xf = np.fft.rfftfreq(pop_dff.size, 1.0 / fps)
     power = np.abs(yf) ** 2
-    # Diagnostic figure only — zero-phase preview so the overlay
-    # aligns with the raw median-dF/F trace in time. The on-disk lowpass
-    # memmap that feeds event detection is still built with the causal
-    # filter in ``compute_lowpass_and_dt`` above.
+    # Diagnostic figure only: always a zero-phase preview, so it aligns
+    # with the raw median-dF/F trace whichever filter Compute used.
     lp, _ = utils.lowpass_zero_phase_1d(
         pop_dff, fps=fps, cutoff_hz=cutoff_hz, order=filter_order,
         sos=None)
@@ -310,7 +310,7 @@ def render_lowpass_figures(
     ax.set_xlim(0, t[-1] if t.size else 1.0)
     ax.set_xlabel("Time (s)")
     ax.set_ylabel(f"dF/F low-pass @ {cutoff_hz:.2f} Hz")
-    ax.set_title(f"Low-pass - {label}")
+    ax.set_title(f"Low-pass preview (zero-phase) - {label}")
     p = figures_dir / "lowpass_dff.png"
     fig.savefig(p, dpi=150)
     fig.savefig(p.with_suffix(".svg"))

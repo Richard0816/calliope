@@ -137,7 +137,9 @@ With `onset_timing = auto`, the filter Tab 4 used decides the method. For
 zero-phase traces each crossing moves forward to the largest derivative before
 the rise ends (`dt <= 0`), for at most `onset_backtrack_s`. For causal or
 unstamped (older) traces `refine_onsets` is used instead (next section). Both
-apply the same `min_rise_dff` gate.
+apply the same `min_rise_dff` gate. Suite2p `spks` onsets have no low-pass
+delay, so with steepest-rise timing they keep their own time; with rise-foot
+timing they are walked back like any other onset, as in older versions.
 
 Check on 60 planted waves per condition in one recording's own noise (758
 cells, each trace shifted in time to remove synchrony; four conditions of signal
@@ -457,9 +459,11 @@ auto-derived from the per-recording circular-shift null or fixed — see below.
   - *What it means to you:* it is a percentile of *chance peaks*, and a 30 min
     recording has about 7,500 of them. With each cell's onsets shifted at random,
     p99 still passed 5 to 39 events per recording and p99.9 0 to 4 (nine
-    recordings, zero-phase or causal). Fewer false events remain in real data,
-    because real events use up many of the onsets. Lower it (99) to admit more
-    borderline events. Before 1.1 the default was 99.
+    recordings, zero-phase or causal). These counts come from shuffled
+    data; how many events in real data are false is not known. Lower it (99) to admit more
+    borderline events. The cost of 99.9 is slow, spread-out swells, whose peak
+    stands out little within `prominence_wlen_s`: in one 758-cell recording a
+    swell of about 170 cells was found at 99 and missed at 99.9. Before 1.1 the default was 99.
 - **Auto prominence shuffles (`auto_min_prominence_n_shuffles`) — default `200`.**
   - *What it does:* number of circular-shift iterations building the null.
   - *What it means to you:* more shuffles = steadier floor, slower render (a few
@@ -606,6 +610,7 @@ Walking each peak outward to a window, then splitting/clamping
     the detection onset.
   - *What it means to you:* leave it on `auto`. To reproduce results from
     before 1.1, set Tab 4 to `causal` and the prominence percentile to 99.
+    Queues and runs saved before 1.1 load with those two settings.
 - **Timing filter cutoff (Hz) (`timing_cutoff_hz`) — default `5.0`.**
   - *What it does:* zero-phase low-pass applied to dF/F before the half-max
     crossing; skipped when at or above ~0.45 x fps.
@@ -695,5 +700,5 @@ Tab 5 inherits the global customtkinter dark theme from `pipeline_gui`.
 
 - **Per-panel resize grips.** All three stacked matplotlib panels (1. heatmap, 2. event raster, 3. population event detection) carry a draggable handle below them. Drag any grip to grow that panel — the scrollable tab body absorbs the extra height. The other panels stay at their current size (no PanedWindow sash redistribution).
 - **Popouts.**
-  - **Prominence distribution** (`ProminencePopout`) — opens from the "Prominence distribution..." button after a render completes; resizable Toplevel with a histogram of candidate-peak prominences and a slider for picking `min_prominence` interactively. It also overlays the **circular-shift null floor** (p95 dotted, p99 dash-dot vertical reference lines): the null independently time-shifts each ROI's onset train so any cross-cell coincidence is pure chance, and `min_prominence` should sit at/above that floor. The null is computed off-thread (`utils.circular_shift_null_prominences`, 200 shuffles) so the popout opens instantly and the lines fill in a few seconds later (a "null floor: computing…" note shows meanwhile); the count label then reports the threshold as a `×` multiple of null p99. By default the same null now also *drives* the floor automatically (`auto_min_prominence`, p99) rather than only being shown — see the Auto prominence floor note in §4. The popout is the manual escape hatch: **applying a value here turns `auto_min_prominence` off** so your pick takes effect. Same null engine (`utils.circular_shift_null_prominences`) as the automatic floor.
+  - **Prominence distribution** (`ProminencePopout`) — opens from the "Prominence distribution..." button after a render completes; resizable Toplevel with a histogram of candidate-peak prominences and a slider for picking `min_prominence` interactively. It also overlays the **circular-shift null floor** (p95 dotted, p99 dash-dot vertical reference lines): the null independently time-shifts each ROI's onset train so any cross-cell coincidence is pure chance, and `min_prominence` should sit at/above that floor. The null is computed off-thread (`utils.circular_shift_null_prominences`, 200 shuffles) so the popout opens instantly and the lines fill in a few seconds later (a "null floor: computing…" note shows meanwhile); the count label then reports the threshold as a `×` multiple of null p99. By default the same null now also *drives* the floor automatically (`auto_min_prominence`, p99.9) rather than only being shown — see the Auto prominence floor note in §4. The popout is the manual escape hatch: **applying a value here turns `auto_min_prominence` off** so your pick takes effect. Same null engine (`utils.circular_shift_null_prominences`) as the automatic floor.
 - **Onset source** + **Manual ROI subset** rows let you pick between derivative / Suite2p `spks` and optionally restrict the heatmap + raster to a user-supplied ROI list.

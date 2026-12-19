@@ -63,6 +63,7 @@ from ...gui_common import (
     drain_queue, open_advanced, pick_tiffs_dialog, spec_defaults,
 )
 from ...core.detection_run import archive_recording_post_detection
+from ...core.run_loader import migrate_params
 from .logic import (
     BATCH_JSON_NAME, BATCH_REPORT_NAME,
     SINGLE_DRIVE_FINALIZE_RATE_BYTES_PER_SEC, TIFF_GLOBS,
@@ -1039,7 +1040,7 @@ class BatchTab(ctk.CTkFrame):
         self._clear_rows()
         defaults = data.get("default_params")
         if isinstance(defaults, dict):
-            self.default_params = defaults
+            self.default_params = migrate_params(defaults)
         scratch = data.get("scratch_dir")
         if isinstance(scratch, str):
             self.scratch_dir_var.set(scratch)
@@ -1047,9 +1048,18 @@ class BatchTab(ctk.CTkFrame):
             self.add_row(
                 identifier=entry.get("identifier", ""),
                 tiffs=entry.get("tiffs", []),
-                params=entry.get("params", {}),
+                params=migrate_params(entry.get("params") or {}),
             )
         self._log(f"Loaded {len(self._rows)} rows from {path}")
+        self._log_if_migrated(
+            [defaults] + [e.get("params") for e in data.get("rows", [])])
+
+    def _log_if_migrated(self, saved: list) -> None:
+        if any(isinstance(p, dict) and migrate_params(p) != p for p in saved):
+            self._log(
+                "  Settings saved by an older version: missing entries were "
+                "filled with the old defaults (causal low-pass, null p99). "
+                "Change them under Advanced to use the new ones.")
 
     # -- CSV import / export ----------------------------------------------
     #
@@ -1150,6 +1160,7 @@ class BatchTab(ctk.CTkFrame):
                     return
                 has_params_col = "params" in reader.fieldnames
                 rows: list[tuple[str, list[str], dict]] = []
+                saved: list[dict] = []
                 for entry in reader:
                     ident = (entry.get("identifier") or "").strip()
                     raw_tiffs = (entry.get("tiffs") or "").strip()
@@ -1167,7 +1178,8 @@ class BatchTab(ctk.CTkFrame):
                             try:
                                 parsed = json.loads(raw_params)
                                 if isinstance(parsed, dict):
-                                    params = parsed
+                                    saved.append(parsed)
+                                    params = migrate_params(parsed)
                                 else:
                                     bad_params_rows += 1
                             except (ValueError, TypeError):
@@ -1189,6 +1201,7 @@ class BatchTab(ctk.CTkFrame):
             # defaults at run time via the existing merge order.
             self.add_row(identifier=ident, tiffs=tiffs, params=params)
         self._log(f"Loaded {len(rows)} rows from {path}")
+        self._log_if_migrated(saved)
         if bad_params_rows:
             self._log(
                 f"  WARNING: {bad_params_rows} row(s) had unparseable "

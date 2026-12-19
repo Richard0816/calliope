@@ -43,6 +43,26 @@ def read_manifest(run_folder: Path) -> Optional[dict]:
     return man if isinstance(man, dict) else None
 
 
+def migrate_params(params: dict) -> dict:
+    """Saved settings from before ``filter_type`` / ``onset_timing`` existed
+    keep the behaviour they were saved under (causal filter, null p99)
+    instead of picking up the newer defaults. Returns a new dict.
+
+    Only full saved copies of Tab 4's / Tab 5's settings are touched (the
+    app always writes all of a tab's keys together). They are recognised by
+    display-only keys (slider limit, heatmap columns) that a hand-written
+    partial row has no reason to carry; such rows get the batch defaults.
+    """
+    p = dict(params)
+    if ({"filter_order", "sg_win_ms", "sg_poly"} <= p.keys()
+            and {"cutoff_max", "time_cols_target"} & p.keys()):
+        p.setdefault("filter_type", "causal")
+    if ({"z_enter", "z_exit", "min_prominence", "time_cols_target"} <= p.keys()
+            and "onset_timing" not in p):
+        p.setdefault("auto_min_prominence_percentile", 99.0)
+    return p
+
+
 def manifest_params(run_folder: Path) -> dict:
     """The run's saved ``params`` dict from the manifest (``{}`` if absent).
 
@@ -56,7 +76,7 @@ def manifest_params(run_folder: Path) -> dict:
     if not isinstance(man, dict):
         return {}
     params = man.get("params")
-    return params if isinstance(params, dict) else {}
+    return migrate_params(params) if isinstance(params, dict) else {}
 
 
 @dataclass
