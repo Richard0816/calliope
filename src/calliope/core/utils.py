@@ -273,9 +273,9 @@ def lowpass_causal_1d(x, fps, cutoff_hz=5.0, order=2, zi=None, sos=None):
     regardless of whether the filter itself is causal. So relative
     timing between neurons survives identical filtering even when
     individual onset times get shifted by the filter's group delay.
-    The trade-off is that absolute onset times are shifted by roughly
-    half the impulse-response duration -- subtract this offset if
-    aligning to external events (stimulus, behavior, etc.). For sharp
+    The trade-off is that absolute onset times are shifted by an
+    amount that depends on the signal, so there is no one offset to
+    subtract when aligning to external events. For sharp
     GCaMP8 transients the IIR's frequency-dependent group delay also
     starts to matter; the planned future upgrade is a linear-phase FIR
     so the constant-group-delay assumption holds exactly across all
@@ -346,19 +346,15 @@ def lowpass_causal_1d(x, fps, cutoff_hz=5.0, order=2, zi=None, sos=None):
 
 
 def lowpass_zero_phase_1d(x, fps, cutoff_hz=1.0, order=2, sos=None):
-    """Zero-phase SOS low-pass for VISUALIZATION ONLY.
+    """Zero-phase SOS low-pass: Tab 4's default filter and preview.
 
     Runs the Butterworth filter forward and then backward (``sosfiltfilt``)
     so the net group delay is zero — the filtered trace lines up with the
     raw trace in time, which is what we want when the user is comparing
     them in an overlay. The trade-off is that the filter peeks into the
-    future, so this is not appropriate upstream of event detection where
-    causal interpretation matters.
-
-    Use ``lowpass_causal_1d`` instead when the output feeds the
-    Savitzky-Golay derivative / event detector — the half-window time
-    lag of a causal IIR is unavoidable but at least *real* in the sense
-    that no future samples were used to compute each output.
+    future, so a rise starts early: time onsets on this trace at the
+    steepest point of the rise (``steepest_onsets``), not at its foot.
+    Two passes also double the attenuation (-6 dB at ``cutoff_hz``).
 
     Parameters mirror ``lowpass_causal_1d``; the streaming ``zi``
     argument is intentionally absent because filtfilt is a two-pass
@@ -585,6 +581,36 @@ def refine_onsets(onsets, lp, fps, min_rise_dff=0.0, backtrack_s=0.8):
         out.append(foot)
     if not out:
         return np.array([], dtype=int)
+    return np.unique(np.asarray(out, dtype=int))
+
+
+def steepest_onsets(onsets, dt, lp, fps, min_rise_dff=0.0, backtrack_s=0.8):
+    """Move each onset crossing to the steepest point of its rise.
+
+    For zero-phase low-pass traces: the filter spreads a rise symmetrically,
+    so its steepest point stays near the true onset, while the foot
+    (:func:`refine_onsets`) comes out early. ``dt`` is the derivative of
+    ``lp``. The search runs forward from the crossing until the rise ends
+    (``dt <= 0``), for at most ``backtrack_s``. A crossing where ``dt`` is not
+    yet positive (spks onsets) searches the whole window. ``min_rise_dff``
+    is the same gate as in :func:`refine_onsets`.
+
+    Returns unique, sorted frame indices.
+    """
+    n = len(dt)
+    win = max(1, int(round(backtrack_s * fps)))
+    out = []
+    for c in np.asarray(onsets, dtype=int):
+        c = min(max(int(c), 0), n - 1)
+        if min_rise_dff > 0.0 and not refine_onsets(
+                [c], lp, fps, min_rise_dff, backtrack_s).size:
+            continue
+        seg = np.asarray(dt[c:min(n, c + win + 1)])
+        if seg[0] > 0:
+            ended = np.flatnonzero(seg <= 0)
+            if ended.size:
+                seg = seg[:ended[0]]
+        out.append(c + int(np.argmax(seg)))
     return np.unique(np.asarray(out, dtype=int))
 
 
@@ -1065,7 +1091,7 @@ class EventDetectionParams:
     # ``min_prominence`` above. Falls back to the static value if the null
     # is empty/degenerate.
     auto_min_prominence: bool = True
-    auto_min_prominence_percentile: float = 99.0
+    auto_min_prominence_percentile: float = 99.9
     auto_min_prominence_n_shuffles: int = 200
     auto_min_prominence_seed: int = 0
 

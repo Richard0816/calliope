@@ -66,10 +66,12 @@ def compute_lowpass_and_dt(
     filter_order: int = 2,
     sg_win_ms: int = 333,
     sg_poly: int = 2,
+    filter_type: str = "zero-phase",
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> dict:
-    """Run causal Butterworth low-pass + SG first-derivative on every
-    kept ROI in ``plane0``. Writes two ``(T, N_kept)`` float32 memmaps:
+    """Run a Butterworth low-pass (``filter_type`` "zero-phase" or
+    "causal") + SG first-derivative on every kept ROI in ``plane0``.
+    Writes two ``(T, N_kept)`` float32 memmaps:
 
         ``r0p7_filtered_dff_lowpass.memmap.float32``
         ``r0p7_filtered_dff_dt.memmap.float32``
@@ -91,6 +93,9 @@ def compute_lowpass_and_dt(
     as ``"120/2350 ROIs (3.4s)"`` every ~5% of progress.
     """
     from . import generation
+    if filter_type not in ("zero-phase", "causal"):
+        raise ValueError(f"filter_type must be 'zero-phase' or 'causal', "
+                         f"got {filter_type!r}")
     plane0 = Path(plane0)
     src_path = plane0 / "r0p7_filtered_dff.memmap.float32"
     if not src_path.exists():
@@ -135,9 +140,14 @@ def compute_lowpass_and_dt(
         for k in range(j1 - j0):
             i = j0 + k
             trace = block[:, k]
-            lp, _, sos = utils.lowpass_causal_1d(
-                trace, fps=fps, cutoff_hz=cutoff_hz, order=filter_order,
-                zi=None, sos=sos)
+            if filter_type == "causal":
+                lp, _, sos = utils.lowpass_causal_1d(
+                    trace, fps=fps, cutoff_hz=cutoff_hz, order=filter_order,
+                    zi=None, sos=sos)
+            else:
+                lp, sos = utils.lowpass_zero_phase_1d(
+                    trace, fps=fps, cutoff_hz=cutoff_hz, order=filter_order,
+                    sos=sos)
             dt = utils.sg_first_derivative_1d(
                 lp, fps=fps, win_ms=sg_win_ms, poly=sg_poly)
             lp_mm[:, i] = lp
@@ -154,7 +164,9 @@ def compute_lowpass_and_dt(
             plane0,
             lowpass_filtered={
                 "cutoff_hz": float(cutoff_hz),
-                "filter_kind": "iir_butter_causal",
+                "filter_kind": ("iir_butter_causal"
+                                if filter_type == "causal"
+                                else "iir_butter_zero_phase"),
                 "order": int(filter_order),
                 "sg_win_ms": int(sg_win_ms),
                 "sg_poly": int(sg_poly),
@@ -180,7 +192,9 @@ def compute_lowpass_and_dt(
 
 def compute_lowpass_offload(plane0_str: str, *, fps: float, cutoff_hz: float,
                             filter_order: int = 2, sg_win_ms: int = 333,
-                            sg_poly: int = 2, progress_q=None) -> float:
+                            sg_poly: int = 2,
+                            filter_type: str = "zero-phase",
+                            progress_q=None) -> float:
     """Picklable :mod:`calliope.core.offload` target for Tab 4.
 
     Runs the low-pass + derivative write in a child process so the GUI
@@ -193,7 +207,7 @@ def compute_lowpass_offload(plane0_str: str, *, fps: float, cutoff_hz: float,
     compute_lowpass_and_dt(
         Path(plane0_str), fps=fps, cutoff_hz=cutoff_hz,
         filter_order=filter_order, sg_win_ms=sg_win_ms, sg_poly=sg_poly,
-        progress_cb=make_progress_cb(progress_q),
+        filter_type=filter_type, progress_cb=make_progress_cb(progress_q),
     )
     return float(cutoff_hz)
 
@@ -319,6 +333,7 @@ def run_lowpass(
       * ``filter_order`` (default 2)
       * ``sg_win_ms`` (default 333)
       * ``sg_poly`` (default 2)
+      * ``filter_type`` ("zero-phase" (default) or "causal")
       * ``fps_override`` (0 or absent -> ``utils.get_fps_from_notes``,
         i.e. ``ops.npy['fs']`` or ``DEFAULT_FPS``)
 
@@ -338,6 +353,7 @@ def run_lowpass(
     summary = compute_lowpass_and_dt(
         plane0, fps=fps, cutoff_hz=cutoff,
         filter_order=order, sg_win_ms=sg_win, sg_poly=sg_poly,
+        filter_type=str(params.get("filter_type", "zero-phase")),
         progress_cb=progress_cb,
     )
     if figures_dir is not None:

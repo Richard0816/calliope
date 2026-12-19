@@ -65,7 +65,7 @@ marks the current cutoff and updates live as the slider moves.
 
 **Why log y.** Calcium signal lives mostly below ~3 Hz at typical GCaMP kinetics; shot noise is roughly white above that. On a log axis the elbow between signal and noise is the cutoff you usually want.
 
-### Step 3 — Causal low-pass filter (`utils.lowpass_causal_1d`)
+### Step 3 — Low-pass filter (`utils.lowpass_zero_phase_1d`, or `lowpass_causal_1d`)
 
 Order-2 (configurable) Butterworth realised as second-order sections (SOS):
 
@@ -73,17 +73,16 @@ Order-2 (configurable) Butterworth realised as second-order sections (SOS):
 nyq    = fps / 2
 cutoff = clip(cutoff_hz, 1e-4, 0.95*nyq)            # avoid Nyquist edge
 sos    = butter(order, cutoff/nyq, btype='low', output='sos')
-zi     = zeros((sos.shape[0], 2))
-zi[:, 0] = x[0]; zi[:, 1] = x[0]                    # init state to first sample
-y, zf  = sosfilt(sos, x, zi=zi)                     # one-direction (causal) filter
+y      = sosfiltfilt(sos, x)                        # filter_type "zero-phase" (default)
+y, zf  = sosfilt(sos, x, zi=first_sample_state)     # filter_type "causal"
 ```
 
 Two important choices:
 
-1. **Causal**, not zero-phase. We do **not** use `filtfilt` here because the downstream derivative + onset detection treats the smoothed signal as causal. The deeper reason this is *safe for cross-correlation*: applying the *same* LTI filter to every ROI trace preserves the location of the inter-ROI cross-correlation peak. The filtered-CCG equals the raw-CCG convolved with the autocorrelation of the filter's impulse response, and that autocorrelation is **even (symmetric)** regardless of whether the filter itself is causal. So relative timing between any two ROIs survives identical filtering — only the **absolute** onset time of each ROI is shifted, by roughly half the impulse-response duration (≈ 0.16 s for the default order-2 Butterworth at 1 Hz cutoff and 15 fps). Subtract this constant offset if aligning to external events (stimulus, behavior, etc.).
-   The visualisation overlay (panel 3, titled "Low-pass preview (zero-phase)" and labelled as such, with a note that Compute writes the causal filter) uses `utils.lowpass_zero_phase_1d` (`sosfiltfilt`) instead — appropriate only because that path is comparing a single trace against its raw version, not computing CCGs.
-   **Future upgrade (planned, not yet wired):** for sharp GCaMP8 transients the IIR's frequency-dependent group delay starts to matter (the constant-group-delay intuition only holds asymptotically for a Butterworth). A linear-phase FIR replacement would make the constant-group-delay assumption exact across all frequencies.
-2. **State initialisation to the first sample.** A zero-initial state would inject a startup transient as the filter "ramped up" from 0 to the dF/F mean. Setting `zi` to repeated copies of `x[0]` makes the filter start at steady state.
+1. **Zero-phase by default** (`filter_type`). Running the filter forward and back removes its delay, so traces line up with the raw dF/F. It also spreads each rise backwards, so an onset must be read at the *steepest point* of the rise, not its foot; Tab 5 does this automatically for zero-phase traces. Two passes double the attenuation (-6 dB at the cutoff instead of -3 dB).
+   `causal` uses past frames only. Its delay is about 0.22 s at low frequencies (order 2, 1 Hz, 15 fps) and depends on the signal, so cells with different kinetics shift by different amounts: do not subtract one fixed value. Traces made before `filter_type` existed are causal, and Tab 5 keeps timing them at the rise foot.
+   The preview in panel 3 is always zero-phase.
+2. **State initialisation to the first sample (causal).** A zero-initial state would inject a startup transient as the filter "ramped up" from 0 to the dF/F mean. Setting `zi` to repeated copies of `x[0]` makes the filter start at steady state.
 
 The same filter, with the same `sos`, is reused per ROI in the worker — `sos` is computed once and cached.
 
@@ -117,8 +116,8 @@ dt_mm = memmap('r0p7_filtered_dff_dt.memmap.float32',     shape=(T, N), mode='w+
 sos = None
 for i in range(N):
     trace = src[:, i].astype(float32)
-    lp, _, sos = lowpass_causal_1d(trace, fps, cutoff_hz=cutoff,
-                                   order=order, sos=sos)
+    lp, sos = lowpass_zero_phase_1d(trace, fps, cutoff_hz=cutoff,
+                                    order=order, sos=sos)   # or lowpass_causal_1d
     dt = sg_first_derivative_1d(lp, fps, win_ms=sg_win_ms, poly=sg_poly)
     lp_mm[:, i] = lp
     dt_mm[:, i] = dt
@@ -175,6 +174,7 @@ order and refreshes when the dialog closes.
 
 | Setting (`key`) | Default | What it does | What it means to you |
 |---|---|---|---|
+| Filter type (`filter_type`) | `zero-phase` | Chooses `lowpass_zero_phase_1d` or `lowpass_causal_1d` for Compute and stamps `filter_kind` in `meta.json`. | Keep zero-phase for timing. Choose `causal` to reproduce older results; Tab 5 then switches its onset timing to match. |
 | Butterworth order (`filter_order`) | `2` | Passed as `order` to `butter(order, cutoff/nyq, btype='low', output='sos')` in `utils.lowpass_causal_1d`. Sets how many biquad second-order sections the SOS filter has: a Butterworth of order *n* rolls off at ≈ `6·n` dB/octave above the cutoff. The same `sos` is designed once and reused for every ROI in the Compute loop. | Raise it (3–4) for a sharper signal/noise split — frequencies just above the cutoff are attenuated harder, so high-frequency shot noise leaks through less. The cost: a steeper IIR has **longer group delay** and more ringing, so causal onset times shift later (the ≈ half-impulse-response lag in §3 grows) and sharp GCaMP8 transients can develop a small overshoot. Lower it to `1` for a very gentle, near-lag-free roll-off at the expense of letting more noise through. Order `2` is the validated default; only change it if the FFT elbow is unusually steep/shallow. Interacts with the cutoff: a higher order makes the cutoff *location* matter more. |
 
 ### Derivative

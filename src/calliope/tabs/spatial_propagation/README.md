@@ -78,12 +78,9 @@ The published payload contains:
 - `event_windows` — `(n_events, 2)` array of `(t0, t1)` seconds.
 - `A` — `(N_iter, n_events)` boolean active-in-event matrix.
 - `first_time` — `(N_iter, n_events)` within-event activation time per ROI per
-  event (NaN if the ROI didn't participate). By default this is the half-max
-  crossing on 5 Hz zero-phase dF/F (Tab 5 `timing_method='half-max'`,
-  `timing_cutoff_hz`), not the detection onset; `timing_method='first onset'`
-  restores the earlier onset times. Half-max timing recovered a synthetic wave
-  with 0.00 s bias and rho 0.82 (8/8 events significant) vs onsets -0.20 s,
-  rho 0.14 (3 of 8).
+  event (NaN if the ROI didn't participate). With `timing_method='auto'` this is
+  the steepest-rise onset for zero-phase traces, or the half-max crossing on
+  5 Hz zero-phase dF/F for causal ones (see the Tab 5 README).
 - `kept_idx` — Suite2p ROI ids that Tab 5 actually iterated over (the
   cell-filter keep mask, intersected with the manual ROI subset if the
   user enabled it on Tab 5).

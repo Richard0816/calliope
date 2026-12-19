@@ -35,6 +35,7 @@ from ...core.utils import (
     mad_z,
     plot_event_detection,
     refine_onsets,
+    steepest_onsets,
     shade_event_windows,
 )
 
@@ -46,6 +47,7 @@ __all__ = [
     "mad_z",
     "plot_event_detection",
     "refine_onsets",
+    "steepest_onsets",
     "shade_event_windows",
     "summary_writer",
 ]

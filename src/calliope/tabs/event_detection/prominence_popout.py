@@ -24,7 +24,7 @@ built by ``utils.circular_shift_null_prominences`` — independently
 time-shifting each ROI's onset train so any cross-cell coincidence is
 pure chance — and answers "how tall does a density bump get from
 random coincidence alone?". A real population event must clear that
-floor. By default (``auto_min_prominence``) the null p99 is applied
+floor. By default (``auto_min_prominence``) the null p99.9 is applied
 automatically as the per-recording prominence floor, and this popout's
 live threshold line snaps onto that floor once it is computed — so what
 you see matches what detection applies. The user can still drag or type
@@ -83,7 +83,7 @@ class ProminencePopout(ctk.CTkToplevel):
         null_percentiles: Optional[dict] = None,
         null_pending: bool = False,
         auto_on: bool = False,
-        auto_percentile: float = 99.0,
+        auto_percentile: float = 99.9,
         title: str = "Prominence distribution",
     ) -> None:
         super().__init__(parent)
@@ -249,7 +249,7 @@ class ProminencePopout(ctk.CTkToplevel):
             self._user_overriding = False
             if self._threshold_line is not None:
                 self._threshold_line.set_label(
-                    f"applied (auto · null p{int(self._auto_pct)})")
+                    f"applied (auto · null p{self._auto_pct:g})")
         self.value_var.set(self._initial_value)
         self._entry.delete(0, tk.END)
         self._entry.insert(0, f"{self._initial_value:.4f}")
@@ -294,7 +294,7 @@ class ProminencePopout(ctk.CTkToplevel):
         self._update_threshold_line(value)
         if self._threshold_line is not None:
             self._threshold_line.set_label(
-                f"applied (auto · null p{int(self._auto_pct)})")
+                f"applied (auto · null p{self._auto_pct:g})")
 
     def _mark_user_override(self) -> None:
         """First manual slider/entry edit while auto is on: this value will
@@ -371,7 +371,7 @@ class ProminencePopout(ctk.CTkToplevel):
                     dict(color="#7f8c8d", linestyle=":", linewidth=1.4))
                 self._null_lines.append(self.ax.axvline(
                     float(finite[p]),
-                    label=f"null p{int(p)} (floor)", **style))
+                    label=f"null p{p:g} (floor)", **style))
         elif self._null_pending:
             self._null_note = self.ax.text(
                 0.99, 0.80, "null floor: computing…",
@@ -406,10 +406,10 @@ class ProminencePopout(ctk.CTkToplevel):
         if (self._auto_on and not self._user_overriding
                 and auto_floor is None and self._null_pending):
             self.count_var.set(
-                f"AUTO floor (null p{int(self._auto_pct)}): computing… "
+                f"AUTO floor (null p{self._auto_pct:g}): computing… "
                 f"({N} candidate peaks)")
             return
-        label = (f"AUTO floor (null p{int(self._auto_pct)})"
+        label = (f"AUTO floor (null p{self._auto_pct:g})"
                  if auto_floor is not None else "min_prominence")
         msg = f"keeping {kept} / {N} candidate peaks at {label} = {v:.4f}"
         # Ratio-to-p99 is only informative for a manual value (when auto is

@@ -285,6 +285,25 @@ def _resolve_fps(plane0: Path, params: dict) -> float:
     return v
 
 
+def _resolve_timing(plane0: Path, params: dict) -> tuple[str, str]:
+    """``(onset_timing, timing_method)`` with "auto" resolved from the filter
+    that made the low-pass traces (``meta.json`` ``filter_kind``).
+
+    Zero-phase traces: onsets at the steepest rise, which also time the
+    cells within an event. Causal or unstamped (older) traces keep the rise
+    foot + half-max pair they were tuned with, so old runs re-open unchanged.
+    """
+    zero = (_read_lowpass_filtered_meta(plane0).get("filter_kind")
+            == "iir_butter_zero_phase")
+    onset = params.get("onset_timing", "auto")
+    if onset == "auto":
+        onset = "steepest rise" if zero else "rise foot"
+    method = params.get("timing_method", "auto")
+    if method == "auto":
+        method = "first onset" if onset == "steepest rise" else "half-max"
+    return onset, method
+
+
 def _resolve_backtrack_s(value: float, plane0: Path, params: dict) -> float:
     """Onset-backtrack window (s). ``value > 0`` is an explicit override;
     otherwise derive it from the recording.
@@ -425,6 +444,7 @@ def run_event_detection(
     min_rise_dff = float(params.get("min_rise_dff", 0.0))
     onset_backtrack_s = _resolve_backtrack_s(
         float(params.get("onset_backtrack_s", 0.0)), plane0, params)
+    onset_timing, timing_method = _resolve_timing(plane0, params)
     time_cols_target = int(params.get("time_cols_target", 1200))
 
     downsample = max(1, T // time_cols_target)
@@ -469,12 +489,19 @@ def run_event_detection(
             z, _, _ = core_utils.mad_z(src_i)
             onsets = core_utils.hysteresis_onsets(
                 z, z_enter, z_exit, fps, min_sep_s=min_sep_s)
-            # Backtrack each crossing to the foot of its rise on the low-pass
-            # dF/F (fixes mid-rise timing); optionally drop sub-``min_rise_dff``
-            # excursions (absolute dF/F floor, off by default).
-            onsets = core_utils.refine_onsets(
-                onsets, lp_i, fps, min_rise_dff=min_rise_dff,
-                backtrack_s=onset_backtrack_s)
+            # Place each crossing at the steepest point (zero-phase traces) or
+            # the foot (causal traces) of its rise; optionally drop
+            # sub-``min_rise_dff`` excursions (absolute dF/F, off by default).
+            if onset_timing == "steepest rise":
+                onsets = core_utils.steepest_onsets(
+                    onsets,
+                    np.gradient(lp_i) if onset_source == "spks" else src_i,
+                    lp_i, fps, min_rise_dff=min_rise_dff,
+                    backtrack_s=onset_backtrack_s)
+            else:
+                onsets = core_utils.refine_onsets(
+                    onsets, lp_i, fps, min_rise_dff=min_rise_dff,
+                    backtrack_s=onset_backtrack_s)
             event_counts[i] = onsets.size
             onsets_by_roi.append(np.asarray(onsets, dtype=np.float64) / fps)
 
@@ -514,11 +541,11 @@ def run_event_detection(
             return_diagnostics=True, **ed_kwargs,
         )
 
-    # Within-event timing (Tabs 7/8, monotonicity): half-max crossings on
-    # lightly filtered dF/F instead of the detection onsets (finding 4).
+    # Within-event timing (Tabs 7/8, monotonicity): the onsets themselves,
+    # or half-max crossings on lightly filtered dF/F.
     # A (who took part) still comes from the onsets.
     dff_path = plane0 / "r0p7_filtered_dff.memmap.float32"
-    if (params.get("timing_method", "half-max") == "half-max"
+    if (timing_method == "half-max"
             and dff_path.exists() and A.size):
         dff = np.memmap(str(dff_path), dtype="float32", mode="r",
                         shape=(T, N_kept_full))
@@ -564,6 +591,8 @@ def run_event_detection(
         "downsample": downsample,
         "event_monotonicity": event_monotonicity,
         "generation": gen,
+        "onset_timing": onset_timing,
+        "timing_method": timing_method,
     }
 
     if figures_dir is not None:

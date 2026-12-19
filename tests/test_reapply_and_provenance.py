@@ -706,7 +706,7 @@ def test_tab4_failing_mid_write_is_refused(tmp_path, monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("disk full")
 
-    monkeypatch.setattr(lowpass_run.utils, "lowpass_causal_1d", boom)
+    monkeypatch.setattr(lowpass_run.utils, "lowpass_zero_phase_1d", boom)
     with pytest.raises(RuntimeError, match="disk full"):
         lowpass_run.compute_lowpass_and_dt(p, fps=10.0, cutoff_hz=1.0)
     with pytest.raises(gen.StaleOutputError, match="did not finish"):

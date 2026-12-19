@@ -91,7 +91,7 @@ class EventDetectionTab(ctk.CTkFrame):
     ``POLL_MS``
         Render-queue polling interval (main thread).
     ``PARAM_SPEC``
-        The 32-entry knob list driving the Advanced... dialog -- the
+        The 33-entry knob list driving the Advanced... dialog -- the
         per-ROI hysteresis / onset-refinement knobs (``z_enter``,
         ``z_exit``, ``min_sep_s``, ``min_rise_dff``,
         ``onset_backtrack_s``), the heatmap ``time_cols_target``, and
@@ -149,6 +149,11 @@ class EventDetectionTab(ctk.CTkFrame):
                  "recording, using the cutoff Tab 4 last computed at "
                  "(~0.8s for fast GCaMP at 1Hz); set a positive value to "
                  "override"},
+        {"name": "onset_timing", "label": "Onset timing",
+         "type": "choice", "choices": ["auto", "steepest rise", "rise foot"],
+         "default": "auto", "group": "Per-ROI hysteresis",
+         "help": "where on the rise an onset is placed. auto = steepest rise "
+                 "for zero-phase traces, rise foot for causal ones (Tab 4)"},
         # Display
         {"name": "time_cols_target", "label": "Heatmap time columns",
          "type": "int", "default": 1200, "group": "Display",
@@ -178,10 +183,12 @@ class EventDetectionTab(ctk.CTkFrame):
                  "fixed value below"},
         {"name": "auto_min_prominence_percentile",
          "label": "Auto prominence percentile",
-         "type": "float", "default": 99.0,
+         "type": "float", "default": 99.9,
          "group": "Population events - peaks",
-         "help": "null percentile used when Auto min prominence is on "
-                 "(fitted to ~99 against hand-tuned recordings)"},
+         "help": "null percentile used when Auto min prominence is on. "
+                 "It is per chance peak, and a 30 min recording has "
+                 "thousands: 99 lets tens of chance events through, "
+                 "99.9 a few"},
         {"name": "auto_min_prominence_n_shuffles",
          "label": "Auto prominence shuffles",
          "type": "int", "default": 200,
@@ -264,11 +271,12 @@ class EventDetectionTab(ctk.CTkFrame):
          "help": "join back-to-back windows whose gap is <= this into one "
                  "event (a seizure becomes one long event); 0 = off"},
         {"name": "timing_method", "label": "Within-event timing",
-         "type": "choice", "choices": ["half-max", "first onset"],
-         "default": "half-max", "group": "Population events - timing",
+         "type": "choice", "choices": ["auto", "half-max", "first onset"],
+         "default": "auto", "group": "Population events - timing",
          "help": "per-ROI activation time inside each event (Tabs 7/8, "
-                 "monotonicity): half-max crossing on lightly filtered "
-                 "dF/F, or the detection onset (more jitter)"},
+                 "monotonicity): the onset, or the half-max crossing on "
+                 "lightly filtered dF/F. auto = onset when onsets are at the "
+                 "steepest rise, else half-max"},
         {"name": "timing_cutoff_hz", "label": "Timing filter cutoff (Hz)",
          "type": "float", "default": 5.0,
          "group": "Population events - timing",
@@ -650,7 +658,7 @@ class EventDetectionTab(ctk.CTkFrame):
         # Circular-shift null floor: computed off-thread (a few seconds at
         # 200 shuffles) so the popout opens instantly with the observed
         # histogram and the null p95/p99 reference lines fill in when ready.
-        # By default (auto_min_prominence) the null p99 drives the applied
+        # By default (auto_min_prominence) the null p99.9 drives the applied
         # per-recording floor; in this popout the null lines are a reference
         # for picking a manual value, and applying one here turns auto off.
         onsets_by_roi = self._last_data.get("onsets_by_roi")

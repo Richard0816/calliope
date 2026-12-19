@@ -18,7 +18,7 @@ Three panels updating live as you move a cutoff slider:
     2. The raw dF/F trace.
     3. The same trace passed through a zero-phase Butterworth low-pass
        at the slider cutoff (preview only, so it lines up in time with
-       panel 2; the memmaps Compute writes use the causal filter).
+       panel 2; Compute uses the Advanced "Filter type").
 
 The "trace source" radio buttons let the user pick which trace to
 inspect: population median (default), mean, the best-scoring ROI
@@ -113,6 +113,12 @@ class LowpassTab(ctk.CTkFrame):
     POLL_MS = 80
 
     PARAM_SPEC: list = [
+        {"name": "filter_type", "label": "Filter type",
+         "type": "choice", "choices": ["zero-phase", "causal"],
+         "default": "zero-phase", "group": "Low-pass filter",
+         "help": "zero-phase = no delay (Tab 5 times onsets at the steepest "
+                 "rise); causal = uses past frames only, delays each trace "
+                 "(the only filter before 1.1)"},
         {"name": "filter_order", "label": "Butterworth order",
          "type": "int", "default": 2, "group": "Low-pass filter"},
         {"name": "sg_win_ms", "label": "SG derivative window (ms)",
@@ -371,9 +377,8 @@ class LowpassTab(ctk.CTkFrame):
 
         f3 = ctk.CTkFrame(body)
         f3.grid(row=2, column=0, sticky="nsew")
-        ctk.CTkLabel(f3, text="3. Low-pass dF/F  (preview: zero-phase, "
-                              "aligned with panel 2; Compute writes the "
-                              "causal filter)",
+        ctk.CTkLabel(f3, text="3. Low-pass dF/F  (preview: always "
+                              "zero-phase, aligned with panel 2)",
                      font=ctk.CTkFont(weight="bold")).pack(
             anchor="w", padx=8, pady=(6, 0))
         self.lp_fig = plt.Figure(figsize=(8, 2.4), tight_layout=True)
@@ -388,7 +393,8 @@ class LowpassTab(ctk.CTkFrame):
 
     def _header_text(self) -> str:
         order = self._params.get("filter_order", 2)
-        return f"Low-pass filter (causal Butterworth, order {order})"
+        kind = self._params.get("filter_type", "zero-phase")
+        return f"Low-pass filter ({kind} Butterworth, order {order})"
 
     def _refresh_header(self) -> None:
         var = getattr(self, "header_var", None)
@@ -694,8 +700,7 @@ class LowpassTab(ctk.CTkFrame):
         cutoff = float(self.cutoff_var.get())
         order = int(self._params.get("filter_order", 2))
         # Zero-phase here so the previewed trace lines up in time with
-        # the raw trace shown above; the on-disk lowpass memmap that
-        # feeds event detection still uses the causal filter.
+        # the raw trace shown above, whichever ``filter_type`` Compute uses.
         lp, _ = utils.lowpass_zero_phase_1d(
             self._mean_dff, fps=self._fps, cutoff_hz=cutoff,
             order=order, sos=None)
@@ -804,6 +809,8 @@ class LowpassTab(ctk.CTkFrame):
                 filter_order=int(self._params.get("filter_order", 2)),
                 sg_win_ms=int(self._params.get("sg_win_ms", 333)),
                 sg_poly=int(self._params.get("sg_poly", 2)),
+                filter_type=str(self._params.get("filter_type",
+                                                 "zero-phase")),
             ),
             progress_kind="status",
             poll_ms=self.POLL_MS,

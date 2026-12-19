@@ -131,7 +131,25 @@ Then merge onsets closer than `min_sep_s · fps` frames into the earliest of the
 
 **Why on the derivative.** GCaMP fluorescence rises fast (~50–200 ms) and decays slowly (hundreds of ms to seconds). The derivative peaks at the moment of fastest rise, which is the closest you can get to spike onset without doing model-based deconvolution.
 
-#### `refine_onsets(onsets, lp, fps, min_rise_dff, backtrack_s)` — foot backtrack + optional rise gate
+#### `steepest_onsets(...)` — steepest point of the rise (default, zero-phase traces)
+
+With `onset_timing = auto`, the filter Tab 4 used decides the method. For
+zero-phase traces each crossing moves forward to the largest derivative before
+the rise ends (`dt <= 0`), for at most `onset_backtrack_s`. For causal or
+unstamped (older) traces `refine_onsets` is used instead (next section). Both
+apply the same `min_rise_dff` gate.
+
+Check on 60 planted waves per condition in one recording's own noise (758
+cells, each trace shifted in time to remove synchrony; four conditions of signal
+strength, cell fraction and speed). Median Spearman rho between estimated and
+true cell order, and median error of the propagation direction:
+
+| Timing | Order rho | Direction error |
+|---|---|---|
+| causal + half-max (previous default) | 0.39 to 0.69 | 3 to 17 deg |
+| zero-phase + steepest rise (default) | 0.76 to 0.97 | 2 to 9 deg |
+
+#### `refine_onsets(onsets, lp, fps, min_rise_dff, backtrack_s)` — foot backtrack + optional rise gate (causal traces)
 
 The Schmitt trigger fires partway *up* the rise (where the derivative robust-z
 crosses `z_enter`), not at its foot. `refine_onsets` (`core/utils.py`, called per ROI
@@ -240,8 +258,9 @@ After all `(start_s, end_s)` pairs are walked:
 `A[i, e] = True` iff ROI `i` has at least one onset inside event `e`'s `[start_s, end_s]`.
 `first_time[i, e]` is the within-event activation time (`NaN` where `A` is False). Participation (`A`) always comes from the onsets; the *timing* depends on `timing_method`:
 
-- **`half-max`** (default): the first upward crossing of half the way from the pre-event baseline (median of the 1 s before the window) to the in-window peak, on dF/F zero-phase low-passed at `timing_cutoff_hz` (default `5` Hz, skipped near Nyquist) and interpolated between frames (`utils.half_max_first_times`, read from `r0p7_filtered_dff.memmap.float32`). The detection onsets come from a heavily low-passed, backtracked trace and jitter by about a propagation delay. On a synthetic travelling wave, half-max timing had bias 0.00 s and IQR 0.05 s against truth, recovered the wave direction with rho 0.82, and was significant in 8/8 events; the onset times gave bias -0.20 s, IQR 0.30 s, rho 0.14, and 3 of 8 events significant.
-- **`first onset`**: `min(onsets_i ∩ [start_s, end_s])`, the previous behaviour. Also the fallback when the filtered dF/F memmap is missing.
+- **`auto`** (default): `first onset` when onsets are at the steepest rise, else `half-max`.
+- **`half-max`**: the first upward crossing of half the way from the pre-event baseline (median of the 1 s before the window) to the in-window peak, on dF/F zero-phase low-passed at `timing_cutoff_hz` (default `5` Hz, skipped near Nyquist) and interpolated between frames (`utils.half_max_first_times`, read from `r0p7_filtered_dff.memmap.float32`). It is the better choice when onsets come from a causal, foot-backtracked trace.
+- **`first onset`**: `min(onsets_i ∩ [start_s, end_s])`. Also the fallback when the filtered dF/F memmap is missing.
 
 This `first_time` is what Tabs 7 and 8 and the per-event monotonicity test consume.
 
@@ -432,13 +451,15 @@ auto-derived from the per-recording circular-shift null or fixed — see below.
     distribution…* popout, which auto-unchecks it) to pin the fixed
     `min_prominence` instead. Cost: it runs `auto_min_prominence_n_shuffles`
     shuffles per render.
-- **Auto prominence percentile (`auto_min_prominence_percentile`) — default `99.0`.**
+- **Auto prominence percentile (`auto_min_prominence_percentile`) — default `99.9`.**
   - *What it does:* which percentile of the null prominence distribution becomes
     the floor when auto is on.
-  - *What it means to you:* fitted to ~99 against nine hand-tuned recordings
-    (null p99 matched the manual median within a few percent; p95 ran ~50 % too
-    low). Lower it (toward 95) to admit more borderline events; raise it for a
-    stricter floor. Useful range ~95–99.
+  - *What it means to you:* it is a percentile of *chance peaks*, and a 30 min
+    recording has about 7,500 of them. With each cell's onsets shifted at random,
+    p99 still passed 5 to 39 events per recording and p99.9 0 to 4 (nine
+    recordings, zero-phase or causal). Fewer false events remain in real data,
+    because real events use up many of the onsets. Lower it (99) to admit more
+    borderline events. Before 1.1 the default was 99.
 - **Auto prominence shuffles (`auto_min_prominence_n_shuffles`) — default `200`.**
   - *What it does:* number of circular-shift iterations building the null.
   - *What it means to you:* more shuffles = steadier floor, slower render (a few
@@ -576,13 +597,15 @@ Walking each peak outward to a window, then splitting/clamping
     active are `population burst`; the rest are `local burst`.
   - *What it means to you:* raise it to call only near-global events
     population bursts.
-- **Within-event timing (`timing_method`) — default `half-max`** (group
-  *Population events - timing*; choices `half-max`, `first onset`).
+- **Onset timing (`onset_timing`) — default `auto`** (choices `auto`,
+  `steepest rise`, `rise foot`; group *Per-ROI hysteresis*). See Step 1.
+- **Within-event timing (`timing_method`) — default `auto`** (group
+  *Population events - timing*; choices `auto`, `half-max`, `first onset`).
   - *What it does:* how `first_time` is computed for Tabs 7/8 and the
     monotonicity test (see §3e): half-max crossing on lightly filtered dF/F, or
     the detection onset.
-  - *What it means to you:* `half-max` is far less jittery; choose `first onset`
-    to reproduce older results.
+  - *What it means to you:* leave it on `auto`. To reproduce results from
+    before 1.1, set Tab 4 to `causal` and the prominence percentile to 99.
 - **Timing filter cutoff (Hz) (`timing_cutoff_hz`) — default `5.0`.**
   - *What it does:* zero-phase low-pass applied to dF/F before the half-max
     crossing; skipped when at or above ~0.45 x fps.
@@ -620,12 +643,11 @@ replace it). Kept editable for reverting to the older heuristic.
 
 **Auto prominence floor (summary).** By default the prominence floor is not a
 single fixed number: with `auto_min_prominence` on, detection derives it for
-*each recording* from that recording's circular-shift null (p99 by default). It
-is a deliberately weak, per-recording estimate that tracks the recording's own
-noise level and errs slightly permissive. Fully overridable — untick
+*each recording* from that recording's circular-shift null (p99.9 by default), so it
+tracks the recording's own noise level. Fully overridable — untick
 `auto_min_prominence` (or apply a value in the *Prominence distribution…*
 popout) to fall back to fixed `min_prominence`, or nudge
-`auto_min_prominence_percentile` within ~95–99. The `min_prominence_used` value
+`auto_min_prominence_percentile` within ~99–99.99. The `min_prominence_used` value
 is recorded in the diagnostics dict.
 
 The Gaussian-fit group is inactive in the default short-event configuration
