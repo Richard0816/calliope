@@ -26,7 +26,7 @@ Public surface
 ``batch_xcorr_clusters(X_A, X_B, fps, max_lag_seconds, ...)``
     The matmul-per-lag routine. Returns three (nA, nB) matrices:
     ``best_lag_sec``, ``max_corr``, ``zero_lag_corr``.
-``circular_shift_null_pvalues(X_A, X_B, observed_max_corr, ...)``
+``circular_shift_null_pvalues(X_A, X_B, fps, max_lag_seconds, ...)``
     Per-pair p-values from a circular-shift null distribution plus
     Benjamini-Hochberg FDR-corrected p-values. Use to flag which
     pair-correlations from ``batch_xcorr_clusters`` are significantly
@@ -376,7 +376,7 @@ def _bh_fdr(pvals):
     return out.reshape(shape)
 
 
-def circular_shift_null_pvalues(X_A, X_B, observed_max_corr, fps,
+def circular_shift_null_pvalues(X_A, X_B, fps,
                                  max_lag_seconds, *,
                                  use_gpu=True, ZA_pre=None, ZB_pre=None,
                                  dtype=np.float32, n_shuffles=10000, seed=0):
@@ -395,26 +395,27 @@ def circular_shift_null_pvalues(X_A, X_B, observed_max_corr, fps,
 
     Null draw
     ---------
-    Each shuffle picks ONE random offset in ``[2L+1, T-2L-1]`` (so the
-    shifted window never overlaps the unshifted band that the original
-    search already covered) and rolls EVERY column of ``X_A`` by that
-    shared offset. Within-A correlations are preserved; the A-vs-B
-    alignment is jittered. The (nA, nB) shuffled max-correlation is
-    compared element-wise against ``observed_max_corr``. It comes from one
-    FFT per pair, which covers every offset, so the run time barely depends
-    on ``n_shuffles``. The lag search wraps around the ends of the trace
-    here, while the observed one pads them with zeros; that affects at most
-    ``L`` of ``T`` samples. Offsets are drawn without repeats, so
-    ``n_shuffles`` is capped at the number available.
+    Each shuffle rolls EVERY column of ``X_A`` by one random offset and
+    takes the max correlation within the lag window, so within-A
+    correlations are preserved and the A-vs-B alignment is jittered. One
+    FFT per pair gives the correlation at every offset, so the run time
+    barely depends on ``n_shuffles``.
+
+    Offsets are drawn without repeats from all ``T`` of them, including
+    those near the real alignment. Leaving those out makes small p-values
+    too small: neighbouring offsets share a chance peak, so a peak in the
+    observed window would be missing from the null. The observed value is
+    recomputed here the same way (the search wraps around the ends of the
+    trace), so it can differ slightly from ``batch_xcorr_clusters``.
 
     P-value convention
     ------------------
     ``p_value = (1 + #{k : shuffled_max_corr_k >= observed}) /
                 (n_shuffles + 1)``
 
-    The ``+1`` numerator follows Phipson & Smyth 2010 ("Permutation
-    P-values should never be zero") so a pair that beats every
-    shuffle still gets a non-zero p, capped at ``1/(n_shuffles+1)``.
+    with ``n_shuffles`` capped at ``T``. Because the window is ``2L+1``
+    offsets wide, p cannot go much below ``(2L+1)/T``, however many
+    shuffles are drawn (about 0.002 for +-2 s in 28 min).
 
     Returns
     -------
@@ -449,18 +450,11 @@ def circular_shift_null_pvalues(X_A, X_B, observed_max_corr, fps,
     L = max(0, min(L, T - 1))
     inv_T = dtype(1.0 / float(T))
 
-    obs = xp.asarray(observed_max_corr, dtype=ZA.dtype)
-
-    # A shuffle searches shifts offset-L..offset+L, so it stays clear of the
-    # observed window (-L..L) only from 2L+1 to T-2L-1.
-    lo, hi = 2 * L + 1, T - 2 * L
-    if hi <= lo or n_shuffles <= 0:
+    if 2 * L + 1 >= T or n_shuffles <= 0:
         ones = np.ones((int(nA), int(nB)), dtype=np.float64)
         return ones, ones.copy()
 
-    # Distinct offsets; a short trace has fewer than ``n_shuffles`` of them.
-    offsets = np.random.default_rng(seed).permutation(
-        np.arange(lo, hi))[:int(n_shuffles)]
+    offsets = np.random.default_rng(seed).permutation(T)[:int(n_shuffles)]
     off = xp.asarray(offsets)
     n_hits = xp.zeros((nA, nB), dtype=xp.int32)
 
@@ -477,7 +471,7 @@ def circular_shift_null_pvalues(X_A, X_B, observed_max_corr, fps,
             step = min(span, width - span)
             best = xp.maximum(best, xp.roll(best, -step, axis=0))
             span += step
-        n_hits[i] = (best[off] >= obs[i]).sum(axis=0)
+        n_hits[i] = (best[off] >= best[0]).sum(axis=0)
 
     if use_gpu:
         n_hits_np = cp.asnumpy(n_hits)
@@ -1073,7 +1067,7 @@ def run_cluster_xcorr_full_fast(
     also computed and ``p_value`` / ``p_value_fdr`` columns are added to the
     summary CSV. See ``circular_shift_null_pvalues`` for the null semantics.
     The run time barely depends on ``n_shuffles``; the smallest possible p
-    is ``1/(n_shuffles+1)``. Set to 0 to disable. The null distribution
+    is set by the lag window and recording length. Set to 0 to disable. The null distribution
     is the field-standard fix for the autocorrelation-inflated false-positive
     rate that parametric tests (Marcenko-Pastur) suffer on calcium imaging
     data -- see Cheng et al. eLife 2023 (doi:10.7554/eLife.81279).
@@ -1200,8 +1194,7 @@ def run_cluster_xcorr_full_fast(
                 # identical across pairs but still reproducible.
                 pair_seed = int(shuffle_seed) + done_groups
                 p_val, p_val_fdr = circular_shift_null_pvalues(
-                    cluster_X[cA], cluster_X[cB], max_c,
-                    fps, max_lag_seconds,
+                    cluster_X[cA], cluster_X[cB], fps, max_lag_seconds,
                     use_gpu=gpu_ok,
                     ZA_pre=cluster_Z[cA], ZB_pre=cluster_Z[cB],
                     n_shuffles=int(n_shuffles), seed=pair_seed,

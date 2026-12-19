@@ -865,8 +865,9 @@ Hand-built; consumed by `core.crosscorrelation` (`batch_xcorr_clusters`).
   - **What it does:** number of circular-shift null draws per ROI
     pair; adds `p_value` / `p_value_fdr` columns to the summary CSVs.
     `0` skips the test. Ignored by per-event runs.
-  - **What it means to you:** the smallest reportable p is
-    `1/(n_shuffles+1)`; raising it barely changes the run time.
+  - **What it means to you:** raising it barely changes the run time, but
+    the smallest p is also limited to about the lag window divided by
+    the recording length (≈ 0.002 for ±2 s in 28 min).
     Set 0 for a fast exploratory batch.
 - **`compute_partial`** — *bool*, default = `False`.
   - **What it does:** computes the population partial-correlation

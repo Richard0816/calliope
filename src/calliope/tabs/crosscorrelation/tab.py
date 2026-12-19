@@ -804,8 +804,8 @@ class CrossCorrelationTab(ctk.CTkFrame):
         ctk.CTkCheckBox(row3_inner, text="use GPU if available",
                         variable=self.gpu_var).pack(side="left")
 
-        # Circular-shift null for per-pair p-values. 500 is the audit-
-        # recommended default for sub-1% p-value resolution; set to 0 to
+        # Circular-shift null for per-pair p-values. One FFT per
+        # pair covers every shift, so 10,000 is as quick as 500; set to 0 to
         # disable (faster, no significance test). Adds an extra
         # ``p_value`` / ``p_value_fdr`` column to the summary CSV.
         # Reference: Cheng et al. eLife 2023, doi:10.7554/eLife.81279.
