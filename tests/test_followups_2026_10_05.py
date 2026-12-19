@@ -45,7 +45,7 @@ def test_pipeline_mask_count_anchors_to_memmap_size(tmp_path):
 def test_batch_spec_has_xcorr_shuffle_and_partial():
     from calliope.tabs.batch.logic import build_batch_param_spec
     spec = {e["name"]: e for e in build_batch_param_spec()}
-    assert spec["n_shuffles"]["default"] == 500
+    assert spec["n_shuffles"]["default"] == 10000
     assert spec["compute_partial"]["default"] is False
     assert spec["n_shuffles"]["group"] == "6. Cross-correlation"
 

@@ -837,7 +837,7 @@ def build_batch_param_spec() -> list:
          "type": "bool", "default": True,
          "group": "6. Cross-correlation"},
         {"name": "n_shuffles", "label": "xcorr shuffles (0 = off)",
-         "type": "int", "default": 500,
+         "type": "int", "default": 10000,
          "group": "6. Cross-correlation",
          "help": "circular-shift null draws per ROI pair; 0 skips the "
                  "p-value columns"},

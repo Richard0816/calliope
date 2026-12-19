@@ -810,7 +810,7 @@ class CrossCorrelationTab(ctk.CTkFrame):
         # ``p_value`` / ``p_value_fdr`` column to the summary CSV.
         # Reference: Cheng et al. eLife 2023, doi:10.7554/eLife.81279.
         ctk.CTkLabel(row3_inner, text="    shuffles (0=off):").pack(side="left")
-        self.n_shuffles_var = tk.StringVar(value="500")
+        self.n_shuffles_var = tk.StringVar(value="10000")
         ctk.CTkEntry(row3_inner, textvariable=self.n_shuffles_var,
                      width=70).pack(side="left", padx=(4, 0))
 
@@ -1531,7 +1531,7 @@ class CrossCorrelationTab(ctk.CTkFrame):
         try:
             n_shuffles = max(0, int(self.n_shuffles_var.get()))
         except (TypeError, ValueError):
-            n_shuffles = 500
+            n_shuffles = 10000
         return {
             "prefix": prefix, "cluster_folder": cfolder, "fps": fps,
             "max_lag_seconds": max_lag,
