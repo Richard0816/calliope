@@ -1166,8 +1166,15 @@ def _get_or_create_shared_registration(config: 'Suite2pPipelineConfig',
         print(f"  > no shared registration yet; running suite2p register-only "
               f"into {shared_dir}")
 
+    # Read exactly the recording's own files, in import order: the originals,
+    # or the shifted TIFFs of a 1.0.x folder (see recording_input.resolve).
+    from . import recording_input
+    source = recording_input.resolve(config.tiff_folder)
+    if config.verbose:
+        print('  > reading ' + ', '.join(str(p) for p in source.files))
     reg_db = dict(db)
     reg_db['data_path'] = [config.tiff_folder]
+    reg_db.update(source.suite2p_db())
     reg_db['save_path0'] = str(shared_dir)
     reg_db['save_folder'] = 'suite2p'
 
@@ -1181,6 +1188,14 @@ def _get_or_create_shared_registration(config: 'Suite2pPipelineConfig',
             f"shared registration completed but data.bin was not written to "
             f"{shared_plane0}. Check suite2p output for errors."
         )
+    got = int(utils.load_plane_view(shared_plane0).get('nframes') or 0)
+    if source.n_frames and got != source.n_frames:
+        shutil.rmtree(shared_dir, ignore_errors=True)
+        raise RuntimeError(
+            f"suite2p read {got} frames but the import counted "
+            f"{source.n_frames}. The file changed, or suite2p cannot read "
+            f"this layout; import the recording again in Tab 1 with 'Copy "
+            f"the original' on.")
     return shared_plane0
 
 
@@ -1310,6 +1325,8 @@ def run_one_pass(tiff_folder: str, save_dir: Path,
     # --- Full run_s2p path (registers + detects) -----------------------
     full_db = dict(db)
     full_db['data_path'] = [tiff_folder]
+    from . import recording_input
+    full_db.update(recording_input.resolve(tiff_folder).suite2p_db())
 
     if verbose:
         print(f"  > running suite2p: "

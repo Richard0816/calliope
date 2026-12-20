@@ -103,6 +103,7 @@ source = { editable = "." }
 dependencies = [
     { name = "cellpose" },
     { name = "customtkinter" },
+    { name = "h5py" },
     { name = "imagecodecs" },
     { name = "matplotlib" },
     { name = "numba" },
@@ -139,6 +140,7 @@ requires-dist = [
     { name = "cupy-cuda11x", marker = "extra == 'gpu-cuda11'" },
     { name = "cupy-cuda12x", marker = "extra == 'gpu-cuda12'" },
     { name = "customtkinter", specifier = ">=5.2,<6" },
+    { name = "h5py", specifier = ">=3.10" },
     { name = "imagecodecs", specifier = ">=2023.1.23" },
     { name = "matplotlib", specifier = ">=3.8,<4" },
     { name = "numba", specifier = ">=0.60,<0.66" },

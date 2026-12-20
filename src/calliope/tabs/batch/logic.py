@@ -32,14 +32,15 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from ...core.recording_input import COPY_PREFIX, is_shifted, read_sidecar
+
 
 # ---------------------------------------------------------------------------
-# Sidecar filenames + TIFF globs
+# Sidecar filenames
 # ---------------------------------------------------------------------------
 
 BATCH_JSON_NAME = "calliope_batch.json"
 BATCH_REPORT_NAME = "batch_report.csv"
-TIFF_GLOBS = ("*.tif", "*.tiff", "*.TIF", "*.TIFF")
 
 # Unambiguous multi-part TIFF names: ScanImage "<acq>_<NNNNN>_<NNNNN>"
 # (last index = file chunk of one acquisition) and "<name>_partNNN".
@@ -153,7 +154,7 @@ def prune_scratch_tree(
     state doesn't abort the entire finalize.
 
     The decision tree (see audit in the lab note) keeps everything
-    the GUI's reload paths read (shifted TIFF for Tab 1, suite2p
+    the GUI's reload paths read (QC files for Tab 1, suite2p
     plane0 npys, dF/F memmaps, calliope_summary.xlsx, cluster
     exports, figures) plus ``_shared_reg/data.bin`` so a manual
     suite2p re-run can skip registration. It only drops:
@@ -182,11 +183,10 @@ def prune_scratch_tree(
       detection re-runs need ``data.bin`` and they'd just
       re-register. ``final_rec`` is the surviving HDD copy: pass it
       so the final-output twin is removed too, not just scratch.
-    * ``keep_shifted=False`` -- drop the motion-corrected
-      ``shifted_*.tif`` / ``NNN_shifted_*.tif``. Tab 1's "reload
-      existing" reads it, so dropping it means a Tab 1 reload would
-      have to regenerate it from a compressed raw (if archived) or
-      re-preprocess. Removed from both ``scratch`` and ``final_rec``.
+    * ``keep_shifted=False`` -- drop the import's plain copies of the
+      original (``calliope_input_*``) and the ``shifted_*.tif`` /
+      ``NNN_shifted_*.tif`` of a 1.0.x run. Re-running detection then
+      needs the original. Removed from both ``scratch`` and ``final_rec``.
     """
     # Extra glob patterns + the data.bin special-case (both hardlink
     # twins) are applied to scratch and -- because the continuous
@@ -195,7 +195,8 @@ def prune_scratch_tree(
     extra_patterns: list[str] = []
     if not keep_shifted:
         extra_patterns += ["**/shifted_*.tif", "**/shifted_*.tiff",
-                           "**/*_shifted_*.tif", "**/*_shifted_*.tiff"]
+                           "**/*_shifted_*.tif", "**/*_shifted_*.tiff",
+                           f"**/{COPY_PREFIX}*"]
     if not keep_registration:
         # Match the registered movie wherever it sits. It is hardlinked
         # between ``_shared_reg/data.bin`` and ``final/.../plane0/data.bin``
@@ -209,10 +210,16 @@ def prune_scratch_tree(
     if not scratch.exists():
         return 0, 0
 
+    # Never an original, whatever its name.
+    originals = {Path(r).resolve() for d in (scratch, final_rec) if d
+                 for r in read_sidecar(d).get("raw_paths") or []}
+
     def _prune_patterns(root: Path, patterns) -> None:
         nonlocal n_paths, bytes_freed
         for pattern in patterns:
             for f in root.glob(pattern):
+                if f.resolve() in originals:
+                    continue
                 try:
                     if f.is_file() or f.is_symlink():
                         sz = 0
@@ -332,7 +339,7 @@ def is_scratch_mirror_skippable(
     The Tab 0 "What to save" opt-outs extend the skip set (defaults
     keep, matching current behavior): ``keep_registration=False``
     skips the registered movie ``data.bin``; ``keep_shifted=False``
-    skips the motion-corrected ``shifted_*.tif`` so neither is ever
+    skips copies of the original and 1.0.x ``shifted_*.tif`` so none is ever
     pre-copied to the HDD output the user asked to shrink.
     """
     parts = rel_path.parts
@@ -352,8 +359,8 @@ def is_scratch_mirror_skippable(
         return True
     if not keep_registration and name == "data.bin":
         return True
-    if not keep_shifted and name.lower().endswith((".tif", ".tiff")) \
-            and "shifted_" in name:
+    if not keep_shifted and (is_shifted(name)
+                             or name.startswith(COPY_PREFIX)):
         return True
     return False
 
@@ -669,8 +676,9 @@ def build_batch_param_spec() -> list:
     # Original-group -> renamed-group. Anything not in the map keeps
     # its native label.
     rename = {
-        # 1. Preprocess (Tab 1)
-        "QC gif": "1. Preprocess - QC GIF",
+        # 1. Import (Tab 1)
+        "Import": "1. Import",
+        "QC gif": "1. Import - QC GIF",
         # 2. Detection (Tab 3)
         "Sparsery": "2. Detection - Sparsery",
         "Cellpose": "2. Detection - Cellpose",

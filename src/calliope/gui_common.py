@@ -1091,10 +1091,10 @@ def pick_tiffs_dialog(parent: tk.Misc, *, title: str,
                       initial_dir: str = "",
                       current_paths: Optional[list[str]] = None,
                       initial_depth: int = 0) -> Optional[list[str]]:
-    """Modal Listbox-based TIFF picker (the same dialog Tab 1 and the
+    """Modal Listbox-based recording picker (the same dialog Tab 1 and the
     batch row "Browse..." buttons open).
 
-    Shows the TIFFs under ``initial_dir`` (recursing to
+    Shows the TIFF, HDF5 and NWB recordings under ``initial_dir`` (recursing to
     ``initial_depth`` sub-levels) in a multi-select Listbox. Returns
     the list of absolute paths the user confirmed, or ``None`` if the
     dialog was cancelled.
@@ -1171,7 +1171,7 @@ def pick_tiffs_dialog(parent: tk.Misc, *, title: str,
             return
         depth = max(0, int(depth_var.get()))
         try:
-            paths = preprocessing.list_tiffs(d, max_depth=depth)
+            paths = preprocessing.list_recordings(d, max_depth=depth)
         except Exception as e:
             status_var.set(f"List error: {e}")
             return
@@ -1189,7 +1189,7 @@ def pick_tiffs_dialog(parent: tk.Misc, *, title: str,
                 listbox.selection_set(i)
         n_sel = len(listbox.curselection())
         status_var.set(
-            f"{len(paths)} TIFFs"
+            f"{len(paths)} recordings"
             + (f"  ({n_sel} pre-selected)" if n_sel else ""))
 
     refresh_btn.configure(command=_refresh)

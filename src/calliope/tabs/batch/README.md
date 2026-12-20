@@ -60,9 +60,9 @@ themselves, one stage at a time. For each row:
 
 1. Build the per-recording save folder at `<output>/<identifier>/` (or
    `<scratch>/<identifier>/` when a scratch dir is set) and resolve the
-   TIFF list (raw paths from the row, no staging — Tab 1's
-   `preprocess_tiff_group` accepts files from arbitrary parents and
-   concatenates them in trailing-index order).
+   file list (original paths from the row, no staging — Tab 1's
+   `import_recording` accepts files from any folder and reads them in
+   trailing-number order).
 2. For each stage in
    `preprocess -> detection -> lowpass -> event_detection -> clustering
    -> crosscorrelation -> spatial_propagation`, `_begin_stage(stage)`:
@@ -193,12 +193,11 @@ the GUI can't reach.
 
 - `<raw.name>.tif` — the Zstd-compressed raw written by Tab 3's
   post-detection archive step. Top-level. Source of truth for any
-  future re-shift / re-register; readable transparently by
+  future re-registration; readable transparently by
   `tifffile.imread`.
 - `_calliope_raw_paths.json` — sidecar listing the original raw
-  source paths. Tab 1's reload uses it to find the raw when
-  regenerating a missing shifted; the archive step writes it
-  during preprocess.
+  source paths. Tab 1 writes it; detection uses it to find the recording, and the
+  archive step to find what to compress.
 - `detection/_shared_reg/suite2p/plane0/` — registration metadata
   only (`ops.npy`, `db.npy`, `settings.npy`, `reg_outputs/`). The
   `data.bin` binary is pruned by `prune_detection_intermediates`
@@ -217,10 +216,10 @@ the GUI can't reach.
 - `calliope_figures/<stage>/` — every batch-report PNG.
 - `qc.gif`, `mean.npy` — Tab 1 outputs at the recording root.
 
-The shifted TIFF (`shifted_*.tif`) is **no longer kept** after the
-archive step. If a future workflow needs it (`load_existing_preprocess`
-for QC reload, or a fresh `do_registration=True` rerun), it is
-regenerated on demand from the compressed raw in ~1 min per 9 GB.
+Copies made by the import (`calliope_input_*`) and the `shifted_*.tif`
+files of a 1.0.x run are **not kept** after the archive step; a re-run
+reads the compressed raw. An original is never deleted by this clean-up,
+whatever its name.
 
 The patterns + keep set live in `SCRATCH_PRUNE_FILE_PATTERNS`,
 `SCRATCH_RECORDING_INTERMEDIATE_DIRS` and `SCRATCH_DETECTION_KEEP_DIRS`
@@ -242,14 +241,14 @@ today's behavior exactly** — an untouched run drops nothing extra.
 | Control | Default | Effect when changed | Consequence |
 |---------|---------|---------------------|-------------|
 | Keep suite2p registration (`data.bin`) | on | off → drop the registered movie `data.bin` (both the `_shared_reg/` and `plane0/` hardlink twins) | detection can't be re-run without re-registering from the TIFF |
-| Keep shifted / motion-corrected TIFF | on | off → drop `shifted_*.tif` / `NNN_shifted_*.tif` | a Tab 1 reload must regenerate it (from the compressed raw, if archived, or by re-preprocessing) |
+| Keep copies of the original | on | off → drop `calliope_input_*` (and `shifted_*.tif` from 1.0.x) | re-running detection needs the original files |
 | Archive raw TIFF (compressed) | off | on → write the Zstd-compressed raw into the output folder | adds a compact archival copy of the raw |
 | Preset **Keep everything** | selected | sets all three to defaults | today's behavior |
-| Preset **Bare minimum (Calliope-only)** | — | registration + shifted both off, archive off | smallest folder that still renders every tab |
+| Preset **Bare minimum (Calliope-only)** | — | registration + copies both off, archive off | smallest folder that still renders every tab |
 
 Mechanics & wiring:
 
-- The shifted TIFF and `data.bin` are still **produced** during the run
+- `data.bin` and any copies are still **produced** during the run
   (detection consumes them); they are pruned at row finalize, not skipped
   at write time.
 - The keep-flags thread from the three `BooleanVar`s through
@@ -273,7 +272,7 @@ Mechanics & wiring:
   - **scratch mode** → Tab 3 archive disabled
     (`archive_post_detection=False`); the finalize worker owns compression
     (gated on `compress_raw_var`) and `prune_scratch_tree` owns the
-    shifted / `data.bin` keep-or-drop (gated on the keep toggles).
+    copies / `data.bin` keep-or-drop (gated on the keep toggles).
   - **non-scratch mode** → there is no finalize worker or
     `prune_scratch_tree` (outputs land directly at the final dir), so Tab 3's
     archive *is* the single owner: `compress_raw_post_detection` ←
@@ -282,7 +281,7 @@ Mechanics & wiring:
 - The finalize worker's optional raw archive runs via
   `core.detection_run.archive_recording_post_detection(compress_raw=True,
   delete_shifted=False, delete_final_bin=False)` so that step owns *only*
-  compression — the keep/drop of shifted + `data.bin` belongs solely to
+  compression — the keep/drop of copies + `data.bin` belongs solely to
   `prune_scratch_tree`, avoiding double-handling.
 - Toggles are session-only (not persisted), matching **Save figures**.
 
@@ -309,8 +308,8 @@ mirror's copy operations are bandwidth-throttled:
   speed during every stage EXCEPT preprocess; during preprocess
   it caps at `SINGLE_DRIVE_FINALIZE_RATE_BYTES_PER_SEC`
   (10 MB/s by default) via `logic.throttled_copy2`. Rationale:
-  preprocess is the one stage that reads source TIFFs from the
-  shared drive — everything else (detection / lowpass / events
+  preprocess and the start of detection read the source files from the
+  shared drive — everything else (lowpass / events
   / clustering / xcorr / spatial) operates on scratch files +
   GPU and doesn't pull big bandwidth off the output drive. So
   during those stages the disk is fair game for the mirror to
@@ -331,7 +330,7 @@ mirror's copy operations are bandwidth-throttled:
    advances through stages. Thread-safe via the GIL: single-
    attribute reads are atomic, and up to one pass (~2 s) of
    staleness across a stage transition is tolerable.
-2. The pipeline runs: Tab 1 writes shifted TIFF to scratch,
+2. The pipeline runs: Tab 1 writes the QC files to scratch,
    Tab 3 writes plane0 outputs to scratch, Tabs 4-8 write
    memmaps and figures. After each write the mirror's next
    poll picks up the new file and copies it to HDD.
@@ -455,11 +454,11 @@ to decide whether scratch has room for the row's peak footprint:
 - **Budget:** `_row_scratch_budget(row)` sums the row's source
   TIFF sizes and multiplies by `_SCRATCH_BUDGET_MULTIPLIER = 3.2`.
   That covers the peak mid-detection footprint:
-  shifted TIFF (~1.0×) + registered `_shared_reg/data.bin` (~1.0×)
+  a copy of the original, if made (~1.0×) + registered `_shared_reg/data.bin` (~1.0×)
   + `sparsery_pass/data.bin` (~1.0×) + final outputs (~0.2×). The
   per-row prune drops the two ~1.0× binaries after extraction, and
   the post-detection archive (Tab 3 step 6) then compresses the
-  raw into the recording folder, deletes the shifted, and drops
+  raw into the recording folder, deletes copies, and drops
   the orphaned `final/data.bin` — the residual stabilises around
   ~0.7× source-size per recording (~0.5× compressed raw + ~0.2×
   npy outputs). Budget is still sized to the peak, not the
@@ -594,8 +593,9 @@ recording's working directory to that path during the run, then
 bulk-copies the finished tree to the slow output folder and deletes the
 scratch copy. The model is:
 
-- Read each source TIFF once from the slow drive (during preprocess).
-- Write the shifted uint16 TIFF, the suite2p binary, all per-pass
+- Read each source file twice from the slow drive (import, then
+  registration), or once with *Copy the original first*.
+- Write the suite2p binary, all per-pass
   detection outputs, dF/F memmaps, and figures to scratch.
 - While the row runs, the continuous mirror (see *Continuous mirror*
   above) copies finished files from scratch to the output folder.
@@ -657,7 +657,7 @@ the slow output folder, matching pre-scratch behavior.
 └── (cluster_results / cross_correlation_full subfolders as Tabs 6/7 produce)
 ```
 
-Per-recording footprint: ~6.5 GB on a 10-min 512×512 @ 15 fps recording (~4.5 GB compressed raw + ~1.9 GB npy outputs). Down from ~20 GB in the pre-archive layout. The `shifted_*.tif` (~9 GB) and `data.bin` (~9 GB, hardlinked) are both dropped post-detection.
+Per-recording footprint: ~6.5 GB on a 10-min 512×512 @ 15 fps recording (~4.5 GB compressed raw + ~1.9 GB npy outputs). Down from ~20 GB in the pre-archive layout. `data.bin` (~9 GB, hardlinked) is dropped post-detection.
 
 Across the whole batch:
 
@@ -747,7 +747,7 @@ PARAM_SPEC entry on their tab).
   a rename inside a tab surfaces as a loud error there, not a silent
   no-op here.
 - Group labels are renamed with a numbered stage prefix
-  (`1. Preprocess - QC GIF`, `2. Detection - dF/F`,
+  (`1. Import - QC GIF`, `2. Detection - dF/F`,
   `3. Low-pass - Butterworth`, …) so the dialog reads top-to-bottom
   in pipeline order.
 
@@ -760,7 +760,7 @@ section** — they are not duplicated here.
 
 | Dialog group prefix | Source PARAM_SPEC | Count | Per-tab reference |
 |---|---|---|---|
-| `1. Preprocess -` | `PreprocessTab.PARAM_SPEC` | 5 | [Tab 1 — Preprocess](../preprocess/README.md) |
+| `1. Import` | `PreprocessTab.PARAM_SPEC` | 8 | [Tab 1 — Import](../preprocess/README.md) |
 | `2. Detection -` | `Suite2pTab.PARAM_SPEC` | 27 (Sparsery / Cell filter / Cellpose / Merge / Cellpose-SAM / dF/F / Pixel scale / GPU / QC / Re-detect) | [Tab 3 — Suite2p detection](../suite2p/README.md) |
 | `3. Low-pass -` | `LowpassTab.PARAM_SPEC` | 3 (Butterworth / SG derivative; the two slider-bound entries `cutoff_min` / `cutoff_max` are left out because only Tab 4's own dialog applies them) | [Tab 4 — Low-pass](../lowpass/README.md) |
 | `4. Events -` | `EventDetectionTab.PARAM_SPEC` | 32 (per-ROI hysteresis + onset refinement / display / population density / peaks / baseline / boundaries / Gaussian fit) | [Tab 5 — Event detection](../event_detection/README.md) |
@@ -937,8 +937,8 @@ Separate from the Advanced dialog, the **What to save** group in the
 tab body (three `BooleanVar` checkboxes + preset) tunes the output
 footprint. These are session-only (not persisted) and documented in
 full under [**What to save**](#what-to-save-user-selectable-output-footprint)
-above: *Keep suite2p registration (`data.bin`)*, *Keep shifted /
-motion-corrected TIFF*, and *Archive raw TIFF (compressed)*, plus the
+above: *Keep suite2p registration (`data.bin`)*, *Keep copies of
+the original*, and *Archive raw TIFF (compressed)*, plus the
 **Keep everything** / **Bare minimum** presets.
 
 ---
@@ -1024,7 +1024,7 @@ math counterpart — the algorithm lives in `core/utils.py` /
   downsample knobs are re-asserted from the row's effective params
   (blank = batch default, like every other key). Disk-full errors are **not** retried (smaller batches can't
   free disk) — they fall through to a normal failure. RAM OOM is most
-  likely in detection/suite2p; preprocess itself is largely OOM-safe
+  likely in detection/suite2p; the import itself is OOM-safe
   (single-TIFF shift auto-falls-back to streaming; the grouped path is
   already streaming), so re-running from preprocess is safe.
 - **A failed stage ends only its own row.** Any stage failure marks the

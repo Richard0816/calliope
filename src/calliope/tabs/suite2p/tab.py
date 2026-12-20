@@ -5,7 +5,7 @@ What this tab does, end to end
 The biggest workhorse tab in the GUI. Drives the entire detection +
 trace-extraction pipeline:
 
-    shifted TIFF (from Tab 1)
+    recording (from Tab 1)
         |
         v
     Sparsery + Cellpose ROI detection
@@ -104,8 +104,8 @@ _DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 
 
 class Suite2pTab(ctk.CTkFrame):
-    """Runs sparse_plus_cellpose -> dF/F -> cell filter on the preprocessed
-    shifted TIFF and renders three panels: live console, raw detected ROIs,
+    """Runs sparse_plus_cellpose -> dF/F -> cell filter on the imported
+    recording and renders three panels: live console, raw detected ROIs,
     and ROIs surviving the cell-filter prediction mask.
 
     Class-attribute layout
@@ -461,7 +461,7 @@ class Suite2pTab(ctk.CTkFrame):
         except (TypeError, ValueError):
             _ct = 0.0
         self.custom_tau_var.set(f"{_ct:g}" if _ct > 0 else "")
-        # Row's frame rate / µm-per-px (0 = read from TIFF metadata).
+        # Row's frame rate / µm-per-px (0 = read from the file).
         self._acq_fields_from_params()
 
     def _build_ui(self) -> None:
@@ -549,7 +549,7 @@ class Suite2pTab(ctk.CTkFrame):
 
         # ---- Acquisition: frame rate + pixel size (UX audit finding 3) ----
         # Mirrors the fps_override / um_per_pixel params. Filled from the
-        # raw TIFF metadata when a recording loads unless the user typed a
+        # recording's metadata when it loads unless the user typed a
         # value; blank = unknown (Run then asks before using the fallback).
         row = ctk.CTkFrame(header, fg_color="transparent")
         row.pack(fill="x", padx=8, pady=2)
@@ -764,7 +764,7 @@ class Suite2pTab(ctk.CTkFrame):
             self._set_acq_fields(
                 md.get("fps"), md.get("um_per_px"),
                 f"from {md['source']}" if md.get("fps") else
-                "frame rate not in the TIFF metadata - enter it")
+                "frame rate not in the file - enter it")
         self.recording_var.set(
             f"Recording: {result.out_dir.name} (not detected yet)")
         self.run_btn.configure(state="normal")
@@ -772,13 +772,13 @@ class Suite2pTab(ctk.CTkFrame):
         if existing is not None and plane0_has_outputs(existing):
             self.load_btn.configure(state="normal")
             self.status_var.set(
-                f"Ready: {result.shifted_tiff.name}  "
+                f"Ready: {result.out_dir.name}  "
                 f"(existing detection at {existing} - 'Load existing' "
                 f"will render without re-running)")
         else:
             self.load_btn.configure(state="disabled")
             self.status_var.set(
-                f"Ready: {result.shifted_tiff.name}  "
+                f"Ready: {result.out_dir.name}  "
                 f"({result.shape_yx[0]}x{result.shape_yx[1]})")
 
     def _on_load_existing(self) -> None:
@@ -971,7 +971,7 @@ class Suite2pTab(ctk.CTkFrame):
         in_batch = getattr(getattr(self.winfo_toplevel(), "batch_tab", None),
                            "_batch_active", False)
         if not in_batch:
-            # A one-off run keeps the raw/shifted TIFFs and data.bin; only
+            # A one-off run keeps the original files and data.bin; only
             # batch archives (UX audit finding 15). The batch sets this
             # key itself on every stage, so a value it left behind must
             # not leak into an interactive run.
@@ -982,7 +982,7 @@ class Suite2pTab(ctk.CTkFrame):
             if not acquisition.recording_metadata(
                     result.out_dir).get("fps") and not messagebox.askyesno(
                     "Frame rate unknown",
-                    f"No frame rate was found in the TIFF metadata and none "
+                    f"No frame rate was found in the recording and none "
                     f"is set.\n\nRun assuming {DEFAULT_FPS:g} Hz? Every event "
                     f"time and duration will be wrong if your acquisition "
                     f"rate differs.\n\nChoose No to enter it in 'Frame rate "
@@ -1072,7 +1072,7 @@ class Suite2pTab(ctk.CTkFrame):
                 f"falling back to {self.GCAMP_OPTIONS[0][0]!r} "
                 f"(tau={tau_override}). Pick a variant from the dropdown.")
 
-        tiff_folder = result.shifted_tiff.parent
+        tiff_folder = result.out_dir
         save_folder = result.out_dir / "detection"
         rec_id = result.out_dir.name
 
@@ -1123,7 +1123,7 @@ class Suite2pTab(ctk.CTkFrame):
         # PARAM_SPEC defaults fill any key missing from _params, so the
         # spec stays the single source of the GUI's defaults.
         params = {**spec_defaults(Suite2pTab.PARAM_SPEC), **self._params}
-        # Frame rate / pixel size from the raw TIFF metadata when left at 0
+        # Frame rate / pixel size from the recording's metadata when left at 0
         # (UX audit finding 3); drives suite2p fs, dF/F, z-drift and scale.
         from ...core import acquisition
         params = acquisition.fill_from_metadata(

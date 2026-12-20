@@ -141,7 +141,7 @@ def run_recording(
             figures_dir=_figures_dir_for(save_folder, "preprocess"),
             progress_cb=_emit,
         )
-        detection_tiff_folder = str(pre.shifted_folder)
+        detection_tiff_folder = str(pre.out_dir)
         stages["preprocess"].update(
             status="ok", duration_s=time.time() - t0)
         _emit(f"preprocess: done -> {detection_tiff_folder}")

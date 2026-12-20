@@ -18,7 +18,7 @@ def test_xcorr_progress_callback_takes_label(tmp_path, monkeypatch):
     plane0 = tmp_path / "plane0"
     monkeypatch.setattr(
         bp.preprocessing, "run_preprocess",
-        lambda **kw: types.SimpleNamespace(shifted_folder=tmp_path,
+        lambda **kw: types.SimpleNamespace(out_dir=tmp_path,
                                            raw_paths=[]))
     monkeypatch.setattr(bp.detection_run, "run_detection",
                         lambda **kw: {"plane0": plane0})

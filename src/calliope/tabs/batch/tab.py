@@ -63,10 +63,11 @@ from ...gui_common import (
     drain_queue, open_advanced, pick_tiffs_dialog, spec_defaults,
 )
 from ...core.detection_run import archive_recording_post_detection
+from ...core.recording_input import RECORDING_EXTS
 from ...core.run_loader import migrate_params
 from .logic import (
     BATCH_JSON_NAME, BATCH_REPORT_NAME,
-    SINGLE_DRIVE_FINALIZE_RATE_BYTES_PER_SEC, TIFF_GLOBS,
+    SINGLE_DRIVE_FINALIZE_RATE_BYTES_PER_SEC,
     build_batch_param_spec, group_multipart_tiffs, is_scratch_owned,
     mark_scratch_owned,
     measure_tree, mirror_sync_pass, prune_scratch_tree,
@@ -239,9 +240,9 @@ class BatchTab(ctk.CTkFrame):
 
     # ---- Scratch capacity pre-flight ----------------------------------
 
-    # Multiplier on the row's source TIFF size that approximates the
+    # Multiplier on the row's source file size that approximates the
     # peak scratch footprint while the row's pipeline is in flight:
-    #   - shifted TIFF written by preprocess  ≈ 1.0x source
+    #   - copy of the original, if one is made  ≈ 1.0x source
     #   - registered binary (_shared_reg/data.bin) ≈ 1.0x source
     #   - sparsery pass binary (sparsery_pass/data.bin) ≈ 1.0x source
     #   - final outputs (F/Fneu/stat/dff memmaps, npy arrays) ≈ 0.2x
@@ -646,7 +647,7 @@ class BatchTab(ctk.CTkFrame):
         ).pack(side="left")
         ctk.CTkCheckBox(
             row,
-            text="Keep shifted / motion-corrected TIFF",
+            text="Keep copies of the original",
             variable=self.keep_shifted_var,
         ).pack(side="left", padx=(12, 0))
         ctk.CTkCheckBox(
@@ -660,8 +661,8 @@ class BatchTab(ctk.CTkFrame):
         ctk.CTkLabel(
             row,
             text=("Dropping registration means detection can't be re-run "
-                  "without re-registering; dropping the shifted TIFF means "
-                  "Tab 1 reload must regenerate it. ROIs + dF/F always kept."),
+                  "without re-registering; dropping copies means it "
+                  "needs the original files. ROIs + dF/F always kept."),
             width=110, anchor="w", justify="left",
             text_color="gray",
         ).pack(side="left", fill="x", expand=True)
@@ -924,8 +925,8 @@ class BatchTab(ctk.CTkFrame):
                 tiff_paths.append(Path(t))
         if not tiff_paths:
             messagebox.showinfo(
-                "No TIFFs",
-                f"Found no .tif/.tiff files under {root_path} "
+                "No recordings",
+                f"Found no TIFF, HDF5 or NWB recordings under {root_path} "
                 f"at depth {depth}.")
             return
 
@@ -978,10 +979,8 @@ class BatchTab(ctk.CTkFrame):
 
     @staticmethod
     def _tiffs_in(folder: Path) -> list[str]:
-        out: list[str] = []
-        for pat in TIFF_GLOBS:
-            out.extend(str(p) for p in folder.glob(pat))
-        return sorted(set(out))
+        from ...core.preprocessing import list_recordings
+        return [str(p) for p in list_recordings(folder)]
 
     def _on_select_all(self) -> None:
         """Tick every row's selection checkbox, or untick them all if
@@ -2059,7 +2058,7 @@ class BatchTab(ctk.CTkFrame):
         # (e.g. a .tif file), and on real directories ``is_file`` may
         # not be a reliable check (file may not exist yet). Cover both
         # by treating any path that looks like a TIFF as a file.
-        if common.suffix.lower() in (".tif", ".tiff") or common.is_file():
+        if common.suffix.lower() in RECORDING_EXTS or common.is_file():
             common = common.parent
         max_depth = 0
         for t in tiffs:
@@ -3208,13 +3207,12 @@ class BatchTab(ctk.CTkFrame):
         # ``AppState.result`` is the PreprocessResult dataclass. Its
         # paths stay at scratch for the whole row (Tabs 4-8 are still
         # writing there), so this row-end pass rewrites ``out_dir``
-        # and the three file paths together. Idempotent: a field
+        # and the two file paths together. Idempotent: a field
         # already outside ``scratch`` makes ``_rewrite`` return
         # ``None`` (no-op).
         pre_result = getattr(state, "result", None)
         if pre_result is not None:
-            for fld in ("out_dir", "shifted_tiff", "qc_gif",
-                        "mean_image_path"):
+            for fld in ("out_dir", "qc_gif", "mean_image_path"):
                 new_p = _rewrite(getattr(pre_result, fld, None))
                 if new_p is not None:
                     try:

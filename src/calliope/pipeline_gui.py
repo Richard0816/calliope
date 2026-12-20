@@ -681,16 +681,12 @@ class PipelineApp(ctk.CTk):
         loaded: list[str] = []
         skipped: list[str] = []
 
-        # 1. Preprocess / QC. regenerate_shifted=False keeps this fast:
-        #    a finished run has had its shifted TIFF archived away, and
-        #    regenerating it from the compressed raw is a multi-GB,
-        #    multi-minute operation that would freeze the UI -- and
-        #    viewing never needs it (only re-detecting does).
+        # 1. Import / QC: the GIF and the mean image, no movie read.
         if inv.has_preprocess:
             try:
                 from .core import preprocessing
                 result = preprocessing.load_existing_preprocess(
-                    str(run_folder), regenerate_shifted=False)
+                    str(run_folder))
                 if result is not None:
                     self.state_obj.set_result(result)
                     loaded.append("QC movie + mean image")

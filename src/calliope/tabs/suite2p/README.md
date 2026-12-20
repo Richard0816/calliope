@@ -1,6 +1,6 @@
 # Tab 3 — Suite2p Detection
 
-**Goal.** Take the shifted TIFF from Tab 1 and produce, per cell:
+**Goal.** Take the recording imported in Tab 1 and produce, per cell:
 - a spatial footprint (which pixels belong to it, with weights),
 - a fluorescence trace `F[t]` over time,
 - a neuropil trace `Fneu[t]` (out-of-focus contamination),
@@ -13,10 +13,10 @@ This is the heaviest tab — it kicks off Suite2p, Cellpose, the dF/F computatio
 
 ## 1. Inputs
 
-- `result.shifted_tiff` (and its sibling shifted TIFFs in the same folder) from Tab 1.
+- `result.out_dir` from Tab 1. `core/recording_input.py::resolve` finds the file(s) to read from there: the original, its copy, or the `shifted_*.tif` of a 1.0.x run. If Suite2p reads a different number of frames than the import counted, the run stops.
 - The in-source **base settings** dict from `calliope.core.calliope_settings` (suite2p registration / detection / extraction overrides on top of suite2p's defaults; the pixel scale is not here — it comes from Tab 3's Pixel-scale params and `core.scale.FOV_UM_REFERENCE`). The user's Advanced parameters and the "Edit suite2p settings..." popout override individual fields at runtime.
 - A **cell-filter checkpoint** (`.pt`) for the trained `CellFilter` model. Ships bundled at `<calliope/data>/cellfilter_best.pt` and is loaded by default. Users can point the Browse... field at their own retrained checkpoint (a successful **Retrain cell filter** in the curation popout selects its new `best.pt` automatically); if the file is missing or unreadable, the third panel falls back to Suite2p's `iscell.npy`.
-- **Frame rate (Hz)** and **µm/px** header fields (mirror `fps_override` / `um_per_pixel`). When a recording loads, they are filled from the raw TIFF metadata (`core/acquisition.py::recording_metadata`, read from the original raw TIFF via the raw-paths sidecar, else any TIFF in the folder) and a source note is shown beside them. Sources: ImageJ `finterval` (s/frame) or `fps` (pixel size from the X-resolution tag when `unit` is microns); ScanImage `SI.hRoiManager.scanVolumeRate` (falling back to `scanFrameRate`) divided by `SI.hScan2D.logAverageFactor`; OME-TIFF `Pixels@TimeIncrement` / `PhysicalSizeX`. A value you type (non-zero) always wins. On Run, `acquisition.fill_from_metadata` fills any remaining 0 and logs `[fps] … from <source>` / `[scale] … µm/px`; with no rate found anywhere (and not in a batch) a confirmation prompt asks whether to run with the 15.08 Hz fallback. Blank or non-positive entries are rejected. When an existing run is opened (Load existing panels, Open run folder), the fields show that run's own frame rate (`ops.npy` `fs`) and µm/px, labelled "from this run".
+- **Frame rate (Hz)** and **µm/px** header fields (mirror `fps_override` / `um_per_pixel`). When a recording loads, they are filled from the metadata of the original file (`core/acquisition.py::recording_metadata`, found via the raw-paths sidecar, else any TIFF in the folder) and a source note is shown beside them. Sources: ImageJ `finterval` (s/frame) or `fps` (pixel size from the X-resolution tag when `unit` is microns); ScanImage `SI.hRoiManager.scanVolumeRate` (falling back to `scanFrameRate`) divided by `SI.hScan2D.logAverageFactor`; OME-TIFF `Pixels@TimeIncrement` / `PhysicalSizeX`; NWB `rate` (or timestamps) and the imaging plane's `grid_spacing`. Plain HDF5 has no standard place for either. A ScanImage pixel size is shown in Tab 1 as a suggestion only. A value you type (non-zero) always wins. On Run, `acquisition.fill_from_metadata` fills any remaining 0 and logs `[fps] … from <source>` / `[scale] … µm/px`; with no rate found anywhere (and not in a batch) a confirmation prompt asks whether to run with the 15.08 Hz fallback. Blank or non-positive entries are rejected. When an existing run is opened (Load existing panels, Open run folder), the fields show that run's own frame rate (`ops.npy` `fs`) and µm/px, labelled "from this run".
 - The **per-recording GCaMP variant**, picked from the dropdown in the Tab 3 header. Resolves to the Suite2p deconvolution `tau` (seconds). Default is jGCaMP8m (`tau = 0.25 s`). A **custom τ (s)** entry field sits next to the dropdown: enter a positive number to override the variant τ (for an indicator not in the preset list, or a rig-calibrated value); leave it blank to use the dropdown. The actual τ used is recorded in `ops.npy` and surfaced in the export `manifest.json`.
 
 ---
@@ -242,7 +242,7 @@ The shared helper `core.detection_run.prune_detection_intermediates(save_folder,
 
 - drops `<save>/detection/sparsery_pass/` (detection-only pass binary + per-pass `F/Fneu/spks/stat` already folded into `final/`),
 - drops `<save>/detection/cellpose_pass/` (defensive — same policy as the sparsery pass),
-- drops `<save>/detection/_shared_reg/suite2p/plane0/data.bin` (registered-movie binary; regeneratable from the shifted TIFF in ~5 min for a manual re-detect),
+- drops `<save>/detection/_shared_reg/suite2p/plane0/data.bin` (registered-movie binary; regeneratable from the recording in ~5 min for a manual re-detect),
 - drops `data_raw*.bin` / `*.tmp` / `*.lock` anywhere under `detection/`,
 - **keeps** `_shared_reg/ops.npy` + the rest of the registration metadata for audit, and **keeps** everything under `final/`.
 
@@ -256,18 +256,18 @@ The same helper is called from `core.detection_run.run_detection` so headless dr
 
 Immediately after the prune, `core.detection_run.archive_recording_post_detection(save_folder, ...)` collapses the recording folder to the smallest stable footprint:
 
-1. **Compress raws into the recording folder.** Reads `_calliope_raw_paths.json` (written at preprocess time by Tab 1's `preprocess_offload` and by `run_preprocess` on the batch / headless path) to locate the originals, then re-encodes each as Zstd-19 and writes it to `<rec>/<raw.name>.tif` at top level. The horizontal-differencing predictor (`predictor=2`) is attempted first for the best ratio on integer fluorescence; if `tifffile` rejects the dtype (it raises `cannot use PREDICTOR.HORIZONTAL` on float raws) **or** the byte-equality check fails, `compress_raw_tiff` falls back to `predictor=1` (no prefilter — Zstd is lossless either way) and only raises if *that* also fails, now with a diagnostic reporting the shape/dtype discrepancy. Byte-equality is verified by decompressing the temp file and comparing to the original array (in-RAM path) or page-by-page (streaming path) before an atomic rename swaps it into place — the source is never overwritten unless the round-trip matches exactly. ~50–60% size reduction is typical on int16/int32 fluorescence TIFFs.
-2. **Delete the shifted TIFFs.** Top-level `*shifted_*.tif` files go away once compression has succeeded for every raw. They're regenerable from the compressed raw via `load_existing_preprocess` (Tab 2's reload path) — see Tab 1's README §4.
+1. **Compress raws into the recording folder.** Reads `_calliope_raw_paths.json` (written at preprocess time by Tab 1's `import_offload` and by `run_preprocess` on the batch / headless path) to locate the originals, then re-encodes each as Zstd-19 and writes it to `<rec>/<raw.name>.tif` at top level. The horizontal-differencing predictor (`predictor=2`) is attempted first for the best ratio on integer fluorescence; if `tifffile` rejects the dtype (it raises `cannot use PREDICTOR.HORIZONTAL` on float raws) **or** the byte-equality check fails, `compress_raw_tiff` falls back to `predictor=1` (no prefilter — Zstd is lossless either way) and only raises if *that* also fails, now with a diagnostic reporting the shape/dtype discrepancy. Byte-equality is verified by decompressing the temp file and comparing to the original array (in-RAM path) or page-by-page (streaming path) before an atomic rename swaps it into place — the source is never overwritten unless the round-trip matches exactly. ~50–60% size reduction is typical on int16/int32 fluorescence TIFFs.
+2. **Delete copies.** Top-level `calliope_input_*` copies made by the import, and the `*shifted_*.tif` of a 1.0.x run, go away once compression has succeeded for every raw. An original is never deleted here, whatever its name. HDF5 and NWB originals are neither compressed nor deleted.
 3. **Delete `<rec>/detection/final/suite2p/plane0/data.bin`.** This is the hardlink twin of the now-pruned `_shared_reg/data.bin`; both sides have to be unlinked to actually free the ~9 GB on disk. Nothing downstream (Tabs 4–8) reads it — only `merge_and_extract` opens it during extraction, after which F.npy / Fneu.npy / spks.npy carry forward.
 4. **Optionally delete the user's external raw originals** (off by default; opt-in via `delete_external_raw_after_archive`).
 
 If compression fails on any raw, the archive step aborts **before** any deletions so the recording stays in a re-runnable state.
 
-**Batch only.** Only batch runs archive. An interactive Run from Tab 3 forces `archive_post_detection=False`: the raw TIFF, the shifted TIFF and `data.bin` are left in place (the status line reads "tidying up intermediates" instead of "archiving raw data"). The batch sets the key itself on every stage, so a value left behind by a batch cannot leak into a later interactive run.
+**Batch only.** Only batch runs archive. An interactive Run from Tab 3 forces `archive_post_detection=False`: the original, any copy and `data.bin` are left in place (the status line reads "tidying up intermediates" instead of "archiving raw data"). The batch sets the key itself on every stage, so a value left behind by a batch cannot leak into a later interactive run.
 
 **Runs in a child process (not the detection thread).** The prune + Zstd-19 compression is slow (minutes on multi-GB raws) and, run on the detection worker *thread*, froze the GUI ("Not Responding") at the end of every run. It now runs in a child process via `core.offload.run_offloaded` calling `core.detection_run.archive_offload` (safe to offload — unlike detection, this step uses no suite2p multiprocessing). The tab draws the panels as soon as detection finishes, then archives in the background with compression progress streamed to the console. **`set_plane0` — the signal Tab 0's batch runner waits on to advance — is published only when the archive completes** (`_on_archive_done`), preserving the previous ordering where a batch row finished only after archiving. Archive failure is logged and still publishes `plane0` (best-effort; it never blocks the pipeline).
 
-Per-recording disk goes from ~20 GB (shifted + orphan `final/data.bin`) to ~6.5 GB (compressed raw + npy outputs).
+Per-recording disk goes from ~11 GB (orphan `final/data.bin` + npy outputs, more with a copy) to ~6.5 GB (compressed raw + npy outputs).
 
 **Param keys** (read from the same `params` dict that drives the rest of detection):
 
@@ -275,12 +275,12 @@ Per-recording disk goes from ~20 GB (shifted + orphan `final/data.bin`) to ~6.5 
 |---|---|---|
 | `archive_post_detection` | `True` | Master switch for the archive step. |
 | `compress_raw_post_detection` | `True` | Compress raws into the recording folder. |
-| `delete_shifted_post_detection` | `True` | Remove top-level `*shifted_*.tif`. |
+| `delete_shifted_post_detection` | `True` | Remove top-level `calliope_input_*` copies and 1.0.x `*shifted_*.tif`. |
 | `delete_final_data_bin_post_detection` | `True` | Remove `detection/final/.../data.bin`. |
 | `delete_external_raw_after_archive` | `False` | Destructive opt-in: delete the original raw at its source path after a verified compressed copy lands. |
 | `raw_compression_level` | `19` | Zstd compression level (1–22). |
 
-**Re-detection cost.** Once archived, re-running detection costs an extra ~1 min for `load_existing_preprocess` to regenerate the shifted from the compressed raw, plus the usual ~5 min of registration + detection. The acceptable trade for ~13 GB/recording saved.
+**Re-detection.** Once archived, re-running detection reads the compressed raw in the recording folder directly, plus the usual ~5 min of registration + detection.
 
 ### Step 7 — `meta.json` provenance sidecar
 

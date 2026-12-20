@@ -139,10 +139,8 @@ def test_clusters_and_xcorr_detected_under_prefix(tmp_path):
     assert inv.has_xcorr
 
 
-def test_load_existing_no_regen_skips_shifted(tmp_path):
-    """A viewing reload of an archived run (no shifted TIFF, sidecar
-    present) must return immediately without regenerating, pointing
-    shifted_tiff at the expected name with shifted_paths empty."""
+def test_load_existing_works_without_the_original(tmp_path):
+    """Viewing a run needs only its QC files, not the recording."""
     import numpy as np
     from calliope.core import preprocessing
 
@@ -150,19 +148,16 @@ def test_load_existing_no_regen_skips_shifted(tmp_path):
     out.mkdir()
     (out / "qc.gif").write_bytes(b"GIF89a")
     np.save(out / "mean.npy", np.zeros((4, 4), dtype=float))
-    # Sidecar references a raw that does NOT exist -- regeneration would
-    # fail/be slow; no-regen mode must not even attempt it.
+    # Sidecar references a raw that does NOT exist.
     (out / "_calliope_raw_paths.json").write_text(
         json.dumps({"raw_paths": [str(tmp_path / "raw_A.tif")]}),
         encoding="utf-8")
 
-    res = preprocessing.load_existing_preprocess(
-        str(out), regenerate_shifted=False)
+    res = preprocessing.load_existing_preprocess(str(out))
 
     assert res is not None
     assert res.qc_gif == out / "qc.gif"
-    assert res.shifted_paths == []
-    assert res.shifted_tiff.name == "shifted_raw_A.tif"
+    assert [p.name for p in res.raw_paths] == ["raw_A.tif"]
     assert tuple(res.shape_yx) == (4, 4)
 
 

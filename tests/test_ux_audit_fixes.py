@@ -109,7 +109,7 @@ def test_scanimage_rate_divides_by_averaging():
 def test_fill_prefers_raw_tiff_and_keeps_user_value(tmp_path):
     import numpy as np
     import tifffile
-    from calliope.core import acquisition, preprocessing
+    from calliope.core import acquisition, recording_input
     raw = tmp_path / "raw" / "rec.tif"
     raw.parent.mkdir()
     tifffile.imwrite(raw, np.zeros((4, 8, 8), np.int16), imagej=True,
@@ -118,7 +118,7 @@ def test_fill_prefers_raw_tiff_and_keeps_user_value(tmp_path):
     rec.mkdir()
     # The shifted TIFF carries no acquisition metadata.
     tifffile.imwrite(rec / "rec_shifted.tif", np.zeros((4, 8, 8), np.uint16))
-    preprocessing.write_raw_paths_sidecar(rec, [raw])
+    recording_input.write_sidecar(rec, [raw])
     logs = []
     out = acquisition.fill_from_metadata({"fps_override": 0.0}, rec,
                                          log=logs.append)
@@ -202,7 +202,7 @@ def test_headless_batch_zero_merged_rois_is_no_rois(tmp_path, monkeypatch):
     from calliope.core.sparse_plus_cellpose import NoRoisDetected
     monkeypatch.setattr(
         bp.preprocessing, "run_preprocess",
-        lambda **kw: types.SimpleNamespace(shifted_folder=tmp_path,
+        lambda **kw: types.SimpleNamespace(out_dir=tmp_path,
                                            raw_paths=[]))
 
     def no_rois(**kw):

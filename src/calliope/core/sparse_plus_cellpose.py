@@ -32,7 +32,7 @@ Tab 3 calls this module's :func:`run` when the user clicks "Run
 detection" (the headless :func:`calliope.core.detection_run.run_detection`
 calls it too). Inputs:
 
-- The shifted TIFF stack from Tab 1.
+- The recording imported in Tab 1.
 - Base settings (calliope's 2-photon defaults) come from
   ``calliope.core.calliope_settings.CALLIOPE_BASE_SETTINGS`` in source.
   Per-session edits flow in via Tab 3's "Edit suite2p settings..."
@@ -770,7 +770,7 @@ def run(
     Parameters
     ----------
     tiff_folder : str | Path
-        Folder containing the shifted TIFF(s). Multi-TIFF groups are
+        Recording folder made by Tab 1. Several files are
         read as one continuous recording.
     save_folder : str | Path
         Where to write ``sparsery_pass``, ``cellpose_pass`` and the

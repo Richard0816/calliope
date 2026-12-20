@@ -2,7 +2,7 @@
 
 What the user sees
 ------------------
-Two side-by-side panels: an animated GIF of the shifted movie on the
+Two side-by-side panels: an animated GIF of the movie on the
 left, and the per-pixel mean image on the right. Under the movie: a
 Play/Pause button, a speed selector (1x-64x) and a frame slider for
 scrubbing; a "Reload from folder..." button re-loads an
@@ -101,7 +101,7 @@ from PIL import Image, ImageTk, UnidentifiedImageError
 from . import logic as preprocessing
 from .logic import PreprocessResult
 
-from ...gui_common import AppState, attach_fig_toolbar, drain_queue
+from ...gui_common import AppState, attach_fig_toolbar
 
 
 class QcTab(ctk.CTkFrame):
@@ -173,19 +173,8 @@ class QcTab(ctk.CTkFrame):
         # User-driven play/pause switch. Default ON (playing).
         self._gif_animate_var = tk.BooleanVar(value=True)
 
-        # "Reload from folder..." regenerates an archived recording's
-        # shifted TIFF in a child process: re-shifting the raw can take a
-        # minute and must not freeze the Tk thread.
-        self._reload_job = None
-        self._reload_q: "queue.Queue" = queue.Queue()
-
         # Build the widgets...
         self._build_ui()
-        drain_queue(self, self._reload_q,
-                    {"log": self._on_reload_log,
-                     "done": self._on_reload_done,
-                     "error": self._on_reload_error},
-                    poll_ms=150)
         # ...and subscribe to the preprocess result channel. The
         # callback will fire when Tab 1 publishes its result, even
         # if that happens long before the user clicks over to this
@@ -267,43 +256,14 @@ class QcTab(ctk.CTkFrame):
             title="Select an already-preprocessed recording folder")
         if not path:
             return
-        if self._reload_job is not None and self._reload_job.running():
-            messagebox.showinfo("Busy", "Still reloading the previous "
-                                "folder; wait for it to finish.")
-            return
-        # Cheap probe first: never regenerates on the Tk thread.
-        result = preprocessing.load_existing_preprocess(
-            path, regenerate_shifted=False)
+        result = preprocessing.load_existing_preprocess(path)
         if result is None:
             messagebox.showwarning(
                 "No outputs",
                 f"Folder {path} doesn't contain the expected "
-                "shifted tiff / qc.gif / mean.npy.")
+                "qc.gif / mean.npy.")
             return
-        if result.shifted_paths or not result.raw_paths:
-            # Shifted TIFF present, or nothing to regenerate it from
-            # (view-only result): publish straight away.
-            self.state.set_result(result)
-            return
-        # Archived run: regenerate the shifted movie in a child process
-        # so Tab 3 can re-detect from it, as before.
-        from ...core import preprocessing as _core_pre
-        from ...core.offload import run_offloaded
-        self.header_var.set(f"Reloading {Path(path).name} "
-                            "(regenerating the shifted movie)...")
-        self._reload_job = run_offloaded(
-            self, self._reload_q, _core_pre.load_existing_offload,
-            args=(str(path),), progress_kind="log")
-
-    def _on_reload_log(self, msg) -> None:
-        self.header_var.set(str(msg))
-
-    def _on_reload_done(self, result) -> None:
         self.state.set_result(result)
-
-    def _on_reload_error(self, msg) -> None:
-        self.header_var.set("Reload failed.")
-        messagebox.showwarning("Reload failed", str(msg))
 
     # -- AppState listener --------------------------------------------------
 

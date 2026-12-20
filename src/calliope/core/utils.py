@@ -670,7 +670,7 @@ def paint_spatial(values_per_roi, stat_list, Ly, Lx):
 
 # Pre-compile a regex matching folder names like ``2025-01-15_00001``
 # **and** ``+``-joined groups like ``2025-01-15_00001+2025-01-15_00002``
-# (preprocess_tiff_group merges multiple TIFFs into one recording named
+# (import_recording joins several files into one recording named
 # by joining the source stems with ``+``). The ``(?:...)`` wraps a
 # non-capturing optional repetition: any number of ``+YYYY-MM-DD_NNN``
 # pieces tacked onto the end.
@@ -2856,31 +2856,17 @@ def reset_adaptive_sizer() -> None:
 
 
 def _peek_tiff_frame_shape(tiff_folder: str):
-    """Return ``(Ly, Lx)`` from the first TIFF in the folder, or None.
+    """Return ``(Ly, Lx)`` of the recording in the folder, or None.
 
-    "Peek" because we don't read pixel data -- we only open the file
-    and look at the page header to find the height and width. Used
-    by ``pick_batch_size``, ``change_nbinned_according_to_free_ram``
-    and ``suite2p_pipeline`` to size things appropriately for the
-    recording's FOV without spending the time or RAM to actually load
-    a frame.
+    Reads only the header. Used by ``pick_batch_size``,
+    ``change_nbinned_according_to_free_ram`` and ``suite2p_pipeline`` to
+    size things for the recording's FOV.
     """
     try:
-        import tifffile
-    except ImportError:
-        return None
-    try:
-        for name in sorted(os.listdir(tiff_folder)):
-            if name.lower().endswith(('.tif', '.tiff')):
-                with tifffile.TiffFile(os.path.join(tiff_folder, name)) as tf:
-                    page = tf.pages[0]
-                    shape = page.shape
-                    if len(shape) >= 2:
-                        return int(shape[-2]), int(shape[-1])
-                break
+        from . import recording_input
+        return recording_input.resolve(tiff_folder).frame_shape()
     except Exception:
         return None
-    return None
 
 
 def change_nbinned_according_to_free_ram(tiff_folder: str,

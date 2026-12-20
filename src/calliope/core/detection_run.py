@@ -54,6 +54,7 @@ from . import utils
 from . import scale as scale_mod
 from . import sparse_plus_cellpose as spc
 from . import preprocessing as _pre
+from . import recording_input as ri
 from .cellfilter.config import SIZE_OUTLIER_Z
 
 
@@ -113,7 +114,7 @@ def prune_detection_intermediates(
 
     Drops ``sparsery_pass/`` + ``cellpose_pass/`` whole, drops
     ``_shared_reg/suite2p/plane0/data.bin`` (~13 GB; regeneratable
-    from the shifted TIFF in ~5 min for a manual re-detect), and
+    from the recording in ~5 min for a manual re-detect), and
     drops stray ``data_raw*.bin`` / ``*.tmp`` / ``*.lock`` artefacts.
     Keeps ``_shared_reg/ops.npy`` + the rest of the registration
     metadata for audit, and keeps everything under ``final/``.
@@ -206,13 +207,15 @@ def archive_recording_post_detection(
 
     Order of operations (each step gated by its flag):
 
-    1. Compress every raw listed in ``_calliope_raw_paths.json``
-       (written by ``run_preprocess``) into the recording folder
-       root, as ``<rec>/<raw.name>.tif``. Verifies byte-equality
+    1. Compress every raw TIFF listed in ``_calliope_raw_paths.json``
+       (written by the import; HDF5 / NWB originals are left alone) into
+       the recording folder root, as ``<rec>/<raw.name>.tif``. Verifies byte-equality
        before swap. If the raw already lives in the recording folder
        (Path equal to dst), the compression is in-place.
-    2. Delete the top-level ``*shifted_*.tif`` files. Only runs if
-       step 1 succeeded for at least one raw (or was disabled).
+    2. Delete the top-level ``*shifted_*.tif`` files of a 1.0.x run and
+       the import's own ``calliope_input_*`` copies, never a file that is
+       itself an original. Only runs if step 1 succeeded for at least one
+       raw (or was disabled).
     3. Delete ``detection/final/suite2p/plane0/data.bin``. (The
        ``_shared_reg/data.bin`` hardlink twin is already removed by
        ``prune_detection_intermediates``; both sides must be gone to
@@ -249,6 +252,7 @@ def archive_recording_post_detection(
 
     # ----- Step 1: compress raws into recording folder ---------------------
     compression_ok = True
+    nothing_to_compress = False
     compressed_dst_for_src: dict[Path, Path] = {}
 
     dst_root = Path(dest_root) if dest_root is not None else rec_root
@@ -292,6 +296,18 @@ def archive_recording_post_detection(
                     "via Tab 0/Batch to enable). Shifted TIFFs and "
                     "data.bin will still be cleaned up."
                 )
+        # Only TIFFs are compressed. An HDF5 / NWB original stays where it is.
+        kept = [p for p in raw_sources
+                if Path(p).suffix.lower() in ri.H5_EXTS]
+        if kept:
+            _log(f"[archive] {len(kept)} HDF5/NWB original(s) left as they "
+                 f"are; keep them, detection reads them again")
+            raw_sources = [p for p in raw_sources if p not in kept]
+            nothing_to_compress = not raw_sources
+        if len({Path(p).name.lower() for p in raw_sources}) < len(raw_sources):
+            _log("[archive] originals share a file name, so one compressed "
+                 "copy would replace the other; nothing archived or deleted")
+            return summary
         if raw_sources:
             for src in raw_sources:
                 src = Path(src)
@@ -327,18 +343,23 @@ def archive_recording_post_detection(
     # that would leave the recording folder with neither a raw nor a
     # compressed copy. Only an explicit compress_raw=False, or a
     # successful compress, may clear them.
-    if compress_raw and summary["compressed"] == 0:
+    if (compress_raw and summary["compressed"] == 0
+            and not nothing_to_compress):
         _log("[archive] WARNING: 0 raws compressed -- keeping shifted "
              "TIFFs and skipping cleanup (check raw paths / sidecar).")
         return summary
 
     # ----- Step 2: delete top-level shifted TIFFs --------------------------
     if delete_shifted:
+        # An original can live in this folder under any name (also one with
+        # ``shifted_`` in it), or have just been archived into it.
+        originals = {Path(r).name for r in
+                     list(raw_paths or []) + _pre.read_raw_paths_sidecar(rec_root)}
         for p in sorted(rec_root.iterdir()):
             if (
                 p.is_file()
-                and p.suffix.lower() in (".tif", ".tiff")
-                and "shifted_" in p.name
+                and (ri.is_shifted(p) or p.name.startswith(ri.COPY_PREFIX))
+                and p.name not in originals
             ):
                 try:
                     sz = p.stat().st_size
@@ -974,7 +995,7 @@ def run_detection(
     Returns ``{plane0: Path, fps: float, T: int, N: int,
     pix_to_um: float|None, figures: list[str]}``.
     """
-    # Frame rate / pixel size from the raw TIFF metadata when the caller
+    # Frame rate / pixel size from the recording's metadata when the caller
     # left them at 0 (UX audit finding 3).
     from . import acquisition
     params = acquisition.fill_from_metadata(params, tiff_folder,

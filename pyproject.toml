@@ -66,6 +66,7 @@ dependencies = [
     "psutil>=5.9",
     "tifffile>=2022.2.2",
     "imagecodecs>=2023.1.23",
+    "h5py>=3.10",
     "torch>=2.4,<3",
     "suite2p==1.0.0.1",
     "cellpose>=4.1,<5",

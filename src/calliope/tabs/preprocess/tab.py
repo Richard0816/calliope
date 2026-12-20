@@ -1,25 +1,26 @@
-"""calliope.tabs.preprocess.tab - Tab 1: Input & Preprocess.
+"""calliope.tabs.preprocess.tab - Tab 1: Import.
 
 What the user sees
 ------------------
 A simple form with three rows: pick a working directory, pick one or
-more TIFFs inside it (multi-selection groups them into a single
-recording), and click Run. While the child process runs, status
+more TIFF, HDF5 or NWB files inside it (multi-selection groups them into
+a single recording), and click Run. While the child process runs, status
 messages stream into the log panel below. When Run finishes, a
 ``PreprocessResult`` is published on ``AppState`` so Tab 2 can
-display the QC GIF and Tab 3 can pick up the shifted TIFF.
+display the QC GIF and Tab 3 can find the original, which Suite2p reads
+directly.
 
 Why a child process
 -------------------
-Preprocessing a 10-minute movie can take 30+ seconds. If we ran it
+Importing a 10-minute movie can take 30+ seconds. If we ran it
 on the main (Tk) thread the GUI would freeze. The pattern used here
 shows up in every "long-running" tab in CalLIOPE:
 
     1. ``_on_run`` / ``_on_force_rerun`` -> ``_start_run`` (main
        thread) snapshots the form values into plain Python types.
-    2. It offloads ``preprocessing.preprocess_offload(...)`` to a child
+    2. It offloads ``preprocessing.import_offload(...)`` to a child
        process via ``core.offload.run_offloaded`` (a thread would let
-       the TIFF I/O / mean / QC-GIF work hold the GIL and freeze the
+       the file I/O / mean / QC-GIF work hold the GIL and freeze the
        GUI). Progress strings and the final ``PreprocessResult`` are
        re-posted from the main thread onto a ``queue.Queue``.
     3. ``drain_queue`` (main thread, scheduled with ``self.after(...)``)
@@ -47,7 +48,7 @@ Lifecycle
     _build_ui         -- lay out the Tk widgets.
     _browse_dir       -- folder picker -> update the working directory.
     _browse_data_root -- folder picker -> output root.
-    _update_existing_status -- cheap probe (never regenerates TIFFs) that
+    _update_existing_status -- cheap probe (reads no movie) that
                          enables Force rerun when outputs already exist.
     _on_run / _on_force_rerun -> _start_run -- snapshot params, launch the
                          child process (or reload existing outputs).
@@ -90,7 +91,7 @@ from ...gui_common import (
 
 
 class PreprocessTab(ctk.CTkFrame):
-    """Tab 1: pick TIFFs and run the shift + QC preprocess.
+    """Tab 1: pick a recording, import it and make its QC files.
 
     Subclasses ``ctk.CTkFrame`` so the instance is itself a Tk widget
     that the content host can pack/grid directly.
@@ -102,6 +103,14 @@ class PreprocessTab(ctk.CTkFrame):
     POLL_MS = 80
 
     PARAM_SPEC: list = [
+        {"name": "copy_input", "label": "Copy the original first",
+         "type": "bool", "default": False, "group": "Import",
+         "help": "keep a plain copy in the output folder and read that; use "
+                 "it when the original is on a network drive"},
+        {"name": "h5_key", "label": "HDF5 dataset",
+         "type": "str", "default": "", "group": "Import",
+         "help": "path of the movie inside an HDF5 / NWB file; blank finds "
+                 "it when there is only one"},
         # QC gif
         {"name": "downsample_t", "label": "Time downsample factor",
          "type": "int", "default": 4, "group": "QC gif",
@@ -140,7 +149,7 @@ class PreprocessTab(ctk.CTkFrame):
         # ('error', msg); ``drain_queue`` (main thread) dispatches them.
         self._log_queue: queue.Queue = queue.Queue()
         # Preprocessing runs in a child process (see core.offload) so the
-        # TIFF shift / mean / QC-GIF work can't hold the GIL and freeze
+        # reading / mean / QC-GIF work can't hold the GIL and freeze
         # the GUI. ``None`` until the first run.
         self._job = None
         # ``self._params`` starts as the dict of defaults pulled out
@@ -167,14 +176,14 @@ class PreprocessTab(ctk.CTkFrame):
 
         Public seam the Tab 0 batch runner calls before this tab's run
         method fires, instead of poking ``_params`` directly. Consumes
-        only the keys this tab owns (the 5 QC-gif knobs) and ignores the
+        only the keys this tab owns (its ``PARAM_SPEC``) and ignores the
         rest. Tab 0 always passes the row's full effective params (batch
         defaults filled in), so a key the row didn't override gets the
         batch default; only a direct caller passing a partial dict leaves
         tab state for absent keys untouched.
         """
         p = params or {}
-        for k in self._qc_keys():
+        for k in spec_defaults(self.PARAM_SPEC):
             if k in p:
                 self._params[k] = p[k]
 
@@ -188,14 +197,14 @@ class PreprocessTab(ctk.CTkFrame):
 
     def _build_ui(self) -> None:
         # Panels stack vertically at their natural heights. Only panels
-        # 2 (TIFF files) and 5 (Log) carry a draggable resize grip --
+        # 2 (recording files) and 5 (Log) carry a draggable resize grip --
         # dragging extends the panel downward and the surrounding
         # scrollable wrapper lets the tab body grow as long as we want.
         # Panels 1, 3, 4 stay fixed-height; resizing one of the variable
         # panels never shrinks the others.
         dir_frame = ctk.CTkFrame(self)
         dir_frame.pack(fill="x", padx=14, pady=(14, 2))
-        ctk.CTkLabel(dir_frame, text="1. Working directory (raw TIFFs)",
+        ctk.CTkLabel(dir_frame, text="1. Working directory (TIFF, HDF5 or NWB recordings)",
                      font=ctk.CTkFont(weight="bold")).grid(
             row=0, column=0, columnspan=2, sticky="w",
             padx=8, pady=(6, 4))
@@ -238,7 +247,7 @@ class PreprocessTab(ctk.CTkFrame):
         tiff_frame.pack(fill="both", expand=True)
         ctk.CTkLabel(
             tiff_frame,
-            text="2. TIFF files  (select 1+; multi-selection -> "
+            text="2. Recording files  (select 1+; multi-selection -> "
                  "one grouped recording)",
             font=ctk.CTkFont(weight="bold")).grid(
             row=0, column=0, columnspan=2, sticky="w",
@@ -318,7 +327,7 @@ class PreprocessTab(ctk.CTkFrame):
             anchor="w", padx=8, pady=(6, 4))
         action_row = ctk.CTkFrame(action, fg_color="transparent")
         action_row.pack(fill="x", padx=8, pady=(0, 8))
-        self.run_btn = ctk.CTkButton(action_row, text="Run preprocessing",
+        self.run_btn = ctk.CTkButton(action_row, text="Import recording",
                                      command=self._on_run)
         self.run_btn.pack(side="left")
         self.rerun_btn = ctk.CTkButton(action_row, text="Force rerun",
@@ -397,7 +406,7 @@ class PreprocessTab(ctk.CTkFrame):
         except (tk.TclError, ValueError):
             depth = 0
         depth = max(0, depth)
-        tiffs = preprocessing.list_tiffs(wd, max_depth=depth)
+        tiffs = preprocessing.list_recordings(wd, max_depth=depth)
         wd_path = Path(wd)
         names: list[str] = []
         for t in tiffs:
@@ -412,7 +421,7 @@ class PreprocessTab(ctk.CTkFrame):
             self.tiff_listbox.selection_set(0)
         else:
             scope = (f"{wd} (depth={depth})" if depth > 0 else wd)
-            self._append_log(f"No .tif/.tiff files in {scope}")
+            self._append_log(f"No TIFF, HDF5 or NWB recordings in {scope}")
         self._update_existing_status()
 
     @staticmethod
@@ -446,54 +455,36 @@ class PreprocessTab(ctk.CTkFrame):
 
     @staticmethod
     def _probe_existing(out_dir: Optional[Path]) -> Optional[PreprocessResult]:
-        """Cheap, Tk-thread-safe check for reusable outputs in ``out_dir``.
-
-        Uses ``regenerate_shifted=False`` so an archived recording
-        (shifted TIFFs pruned, raw sidecar present) is *never*
-        re-shifted here -- that is a multi-GB, multi-minute job and this
-        runs on every listbox click / identifier keystroke. Returns the
-        result when the shifted TIFFs are on disk, or when they are
-        archived but regenerable (every raw named by the sidecar still
-        exists at its path or inside the recording folder). Otherwise
-        ``None``, and Run preprocesses from the selected TIFFs.
-        """
+        """Cheap check for reusable outputs in ``out_dir``: QC files present
+        and the recording they came from still found. Reads no movie, so it
+        is safe on every listbox click / identifier keystroke."""
         if out_dir is None:
             return None
-        res = preprocessing.load_existing_preprocess(
-            out_dir, regenerate_shifted=False)
+        res = preprocessing.load_existing_preprocess(out_dir)
         if res is None:
             return None
-        if res.shifted_paths:
-            return res
-        raws = list(res.raw_paths or [])
-        if raws and all(Path(r).exists() or (Path(out_dir) / Path(r).name)
-                        .is_file() for r in raws):
-            return res
-        return None
+        from ...core.recording_input import resolve
+        try:
+            resolve(out_dir)
+        except (OSError, ValueError):
+            return None
+        return res
 
     def _update_existing_status(self) -> None:
         out_dir = self._existing_out_dir()
-        existing = self._probe_existing(out_dir)
-        if existing is not None:
+        if self._probe_existing(out_dir) is not None:
             self.rerun_btn.configure(state="normal")
-            if existing.shifted_paths:
-                self.status_var.set(
-                    f"Existing outputs at {out_dir} - Run will load them; "
-                    f"use Force rerun to redo.")
-            else:
-                self.status_var.set(
-                    f"Archived outputs at {out_dir} - Run will regenerate "
-                    f"the shifted TIFF(s) from the raw; use Force rerun "
-                    f"to redo.")
-        else:
-            self.rerun_btn.configure(state="disabled")
-            if out_dir is not None:
-                n = len(self._selected_tiff_names())
-                suffix = f" ({n} TIFFs as one group)" if n > 1 else ""
-                self.status_var.set(
-                    f"No existing outputs; Run will preprocess{suffix}.")
-            else:
-                self.status_var.set("Idle.")
+            self.status_var.set(
+                f"Existing outputs at {out_dir} - Run will load them; "
+                f"use Force rerun to redo.")
+            return
+        self.rerun_btn.configure(state="disabled")
+        if out_dir is None:
+            self.status_var.set("Idle.")
+            return
+        n = len(self._selected_tiff_names())
+        suffix = f" ({n} files as one group)" if n > 1 else ""
+        self.status_var.set(f"No existing outputs; Run will import{suffix}.")
 
     def _on_run(self) -> None:
         self._start_run(force=False)
@@ -511,7 +502,7 @@ class PreprocessTab(ctk.CTkFrame):
 
     def _start_run(self, force: bool) -> None:
         if self._job is not None and self._job.running():
-            messagebox.showinfo("Busy", "Preprocessing is already running.")
+            messagebox.showinfo("Busy", "An import is already running.")
             return
 
         wd = self.dir_var.get().strip()
@@ -521,7 +512,7 @@ class PreprocessTab(ctk.CTkFrame):
         if not wd or not names:
             messagebox.showerror(
                 "Missing input",
-                "Select a working directory and at least one TIFF.")
+                "Select a working directory and at least one recording.")
             return
         if not data_root:
             messagebox.showerror("Missing output",
@@ -536,36 +527,19 @@ class PreprocessTab(ctk.CTkFrame):
         if not force:
             out_dir = self._existing_out_dir()
             existing = self._probe_existing(out_dir)
-            if existing is not None and existing.shifted_paths:
+            if existing is not None:
                 self._append_log(
                     f"--- Loading existing outputs from {out_dir} ---")
                 self._on_done(existing)
                 return
-            if existing is not None:
-                # Archived run: regenerating the shifted TIFF(s) from the
-                # raw is heavy, so do it in a child process like a fresh
-                # preprocess rather than on the Tk thread.
-                self._set_busy()
-                self._append_log(
-                    f"--- Regenerating archived shifted TIFF(s) in "
-                    f"{out_dir} ---")
-                from ...core.offload import run_offloaded
-                self._job = run_offloaded(
-                    self, self._log_queue,
-                    preprocessing.load_existing_offload,
-                    args=(str(out_dir),),
-                    progress_kind="log",
-                    poll_ms=self.POLL_MS,
-                )
-                return
 
         self._set_busy()
         if len(srcs) == 1:
-            self._append_log(f"--- Preprocessing {srcs[0].name} ---")
+            self._append_log(f"--- Importing {srcs[0].name} ---")
         else:
             self._append_log(
-                f"--- Preprocessing group '{identifier}' "
-                f"({len(srcs)} TIFFs, in trailing-index order):")
+                f"--- Importing group '{identifier}' "
+                f"({len(srcs)} files, in trailing-index order):")
             for s in srcs:
                 self._append_log(f"      {s.name}")
             self._append_log("---")
@@ -576,23 +550,19 @@ class PreprocessTab(ctk.CTkFrame):
         qc_params = {k: params[k] for k in self._qc_keys() if k in params}
         explicit_identifier = self.identifier_var.get().strip() or None
 
-        # Offload to a child process (not a thread): TIFF I/O + the
-        # mean / QC-GIF work would otherwise hold the GIL and freeze the
-        # GUI. Only path strings + a flag + the qc_params dict cross the
-        # boundary; progress strings come back as ("log", msg) so the
-        # existing ``_append_log`` handler is reused. The done payload is
-        # the picklable PreprocessResult ``_on_done`` already expects.
-        # ``force`` makes the group path overwrite existing shifted TIFFs
-        # instead of reusing them (Force rerun promises an overwrite).
-        group = len(srcs) > 1
-        rec_name = identifier if group else explicit_identifier
+        # Offload to a child process (not a thread): the file I/O + mean /
+        # QC-GIF work would otherwise hold the GIL and freeze the GUI. Only
+        # plain values cross the boundary; progress strings come back as
+        # ("log", msg), and the done payload is the PreprocessResult.
+        rec_name = identifier if len(srcs) > 1 else explicit_identifier
         from ...core.offload import run_offloaded
         self._job = run_offloaded(
             self, self._log_queue,
-            preprocessing.preprocess_offload,
+            preprocessing.import_offload,
             args=([str(s) for s in srcs], data_root),
-            kwargs=dict(recording_name=rec_name, group=group,
-                        qc_params=qc_params, force=force),
+            kwargs=dict(recording_name=rec_name, qc_params=qc_params,
+                        h5_key=str(params.get("h5_key") or "").strip(),
+                        copy_input=bool(params.get("copy_input"))),
             progress_kind="log",
             poll_ms=self.POLL_MS,
         )
@@ -604,11 +574,10 @@ class PreprocessTab(ctk.CTkFrame):
         self.status_var.set("Running...")
 
     def _on_advanced(self) -> None:
-        if open_advanced(self, "Preprocess - Advanced parameters",
+        if open_advanced(self, "Import - Advanced parameters",
                          self.PARAM_SPEC, self._params):
             self._append_log(
-                "[GUI] Advanced parameters updated. Re-run preprocessing "
-                "to apply.")
+                "[GUI] Advanced parameters updated. Import again to apply.")
 
     # -- Logging / queue drain ---------------------------------------------
 
@@ -625,16 +594,16 @@ class PreprocessTab(ctk.CTkFrame):
         self.status_var.set(f"Done - {result.n_frames} frames."
                             if result.n_frames > 0
                             else "Loaded existing outputs.")
-        self._append_log(
-            f"Outputs: {result.qc_gif.name}, "
-            f"{result.shifted_tiff.name}, mean.npy")
+        self._append_log(f"Outputs: {result.qc_gif.name}, mean.npy")
         from ...core import acquisition
         md = acquisition.recording_metadata(result.out_dir)
         self._append_log(
             f"Frame rate: {md['fps']:g} Hz ({md['source']}); edit it in "
             f"Tab 3 if wrong." if md.get("fps") else
-            "Frame rate: NOT in the TIFF metadata - enter it in Tab 3 "
+            "Frame rate: NOT in the file - enter it in Tab 3 "
             "before running detection.")
+        for line in acquisition.notes(md):
+            self._append_log(line)
         self.state.set_result(result)
 
     def _on_error(self, msg: str) -> None:
@@ -645,4 +614,4 @@ class PreprocessTab(ctk.CTkFrame):
         self._append_log(f"ERROR: {msg}")
         if report_stage_error(self.state, msg):
             return
-        messagebox.showerror("Preprocessing failed", msg)
+        messagebox.showerror("Import failed", msg)

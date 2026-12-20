@@ -3,13 +3,13 @@
 Why this file is so short
 -------------------------
 This is a *re-export shim*. The tab's UI lives in ``tab.py`` next to
-this file; the heavy lifting (intensity-shifting TIFFs, building
-mean images, generating QC GIFs) lives in
+this file; the heavy lifting (checking the recording, building
+the mean image and the QC GIF) lives in
 ``calliope.core.preprocessing``. The shim exists so the
 tab module can write::
 
     from . import logic as preprocessing
-    preprocessing.preprocess_offload(...)
+    preprocessing.import_offload(...)
 
 and keep its call sites unchanged even if the underlying functions
 move around inside ``core``.
@@ -25,7 +25,7 @@ The ``__all__`` list at the bottom is Python's way of saying "these
 are the public names of this module". When someone does
 ``from calliope.tabs.preprocess.logic import *`` they get exactly
 the names listed; ``__all__`` is only consulted for ``import *`` --
-explicit imports like ``from logic import list_tiffs`` always
+explicit imports like ``from logic import list_recordings`` always
 work regardless.
 """
 
@@ -36,23 +36,18 @@ from __future__ import annotations
 # to ``calliope/``, then into ``core.preprocessing``. The dots count
 # package levels, not directories.
 #
-# Only the names Tab 1 actually uses: the child-process targets
-# (``preprocess_offload`` for a run, ``load_existing_offload`` for
-# regenerating an archived recording) and the cheap discovery helpers.
-# ``preprocess_tiff`` / ``preprocess_tiff_group`` run inside the child
-# process and are reached from ``core.preprocessing`` directly.
+# Only the names Tab 1 actually uses: the child-process target and the
+# cheap discovery helpers.
 from ...core.preprocessing import (
     PreprocessResult,
-    list_tiffs,
-    load_existing_offload,
+    import_offload,
+    list_recordings,
     load_existing_preprocess,
-    preprocess_offload,
 )
 
 __all__ = [
     "PreprocessResult",
-    "list_tiffs",
-    "load_existing_offload",
+    "import_offload",
+    "list_recordings",
     "load_existing_preprocess",
-    "preprocess_offload",
 ]
