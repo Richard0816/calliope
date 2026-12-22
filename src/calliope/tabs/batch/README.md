@@ -219,7 +219,7 @@ the GUI can't reach.
 Copies made by the import (`calliope_input_*`) and the `shifted_*.tif`
 files of a 1.0.x run are **not kept** after the archive step; a re-run
 reads the compressed raw. An original is never deleted by this clean-up,
-whatever its name.
+whatever its name, and neither is a copy Suite2p needs (`required_copies`).
 
 The patterns + keep set live in `SCRATCH_PRUNE_FILE_PATTERNS`,
 `SCRATCH_RECORDING_INTERMEDIATE_DIRS` and `SCRATCH_DETECTION_KEEP_DIRS`
@@ -242,7 +242,7 @@ today's behavior exactly** — an untouched run drops nothing extra.
 |---------|---------|---------------------|-------------|
 | Keep suite2p registration (`data.bin`) | on | off → drop the registered movie `data.bin` (both the `_shared_reg/` and `plane0/` hardlink twins) | detection can't be re-run without re-registering from the TIFF |
 | Keep copies of the original | on | off → drop `calliope_input_*` (and `shifted_*.tif` from 1.0.x) | re-running detection needs the original files |
-| Archive raw TIFF (compressed) | off | on → write the Zstd-compressed raw into the output folder | adds a compact archival copy of the raw |
+| Archive raw TIFF (compressed) | off | on → write the Zstd-compressed raw into the output folder | adds a compact archival copy of the raw. An original already in the output folder is not compressed in place if it has ImageJ, OME or ScanImage metadata or more than one image series; the row's finalize line lists it |
 | Preset **Keep everything** | selected | sets all three to defaults | today's behavior |
 | Preset **Bare minimum (Calliope-only)** | — | registration + copies both off, archive off | smallest folder that still renders every tab |
 
@@ -290,6 +290,8 @@ Mechanics & wiring:
 An **Export NWB file** parameter (Output group, default off) writes a DANDI-style `<recording_id>.nwb` for each recording. When set, the export runs at the end of the row's pipeline — after event detection, so population event windows are included — and is mirrored to the output drive with the rest of the outputs. The file carries the ImagingPlane, per-ROI PlaneSegmentation (with `iscell` probability and ROI source), Fluorescence / Neuropil / DfOverF series, the OASIS deconvolved spike estimate, and event windows; imaging metadata is read from each recording's `meta.json`. NWB support is an optional dependency (`pip install 'calliope[nwb]'`). The step is best-effort: a missing pynwb or a write error is logged and never stops the batch.
 
 ### Continuous mirror (both single-drive and two-drive scratch)
+
+Neither the mirror nor the final sweep deletes or replaces a file that a recording's import sidecar names as an original (`logic.is_original`), even when scratch holds a different file at that path. The originals named by the final folder's sidecars are taken once when the row's mirror starts (`logic.protected_originals`, compared by file identity and by path, for each original and for its archived copy in the recording folder), so mirroring a new sidecar over an old one does not remove that protection.
 
 The transfer architecture is now uniform across drive layouts:
 a daemon thread spawned at row start (`_start_mirror_for_row`)

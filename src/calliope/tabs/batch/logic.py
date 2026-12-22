@@ -211,8 +211,11 @@ def prune_scratch_tree(
         return 0, 0
 
     # Never an original, whatever its name.
+    # Nor a copy the import needed (Suite2p reads the original differently).
     originals = {Path(r).resolve() for d in (scratch, final_rec) if d
                  for r in read_sidecar(d).get("raw_paths") or []}
+    originals |= {(Path(d) / c).resolve() for d in (scratch, final_rec) if d
+                  for c in read_sidecar(d).get("required_copies") or []}
 
     def _prune_patterns(root: Path, patterns) -> None:
         nonlocal n_paths, bytes_freed
@@ -453,11 +456,57 @@ def measure_tree(root: Path) -> tuple[int, int]:
     return n, nb
 
 
+def protected_originals(final: Path) -> set:
+    """Every original named by an import sidecar under ``final``. Taken once
+    when a row's mirror starts, before scratch can replace those sidecars."""
+    from ...core import recording_input as ri
+    out = set()
+    for side in Path(final).rglob(ri.RAW_PATHS_SIDECAR):
+        for r in ri.read_sidecar(side.parent).get("raw_paths") or []:
+            # The original, and its archived copy in the recording folder,
+            # by identity and by path (also when it appears later).
+            for p in (Path(r), side.parent / Path(r).name):
+                out |= {_ident(p), _path_key(p)}
+    return out
+
+
+def _path_key(p) -> tuple:
+    return ("path", str(Path(p).resolve()).lower())
+
+
+def _ident(p) -> tuple:
+    """A file's identity: (device, inode) when it exists, else its path."""
+    p = Path(p)
+    try:
+        st = p.stat()
+        return ("id", st.st_dev, st.st_ino)
+    except OSError:
+        return _path_key(p)
+
+
+def is_original(dp: Path, final: Path, protected=None) -> bool:
+    """True when ``dp`` is a recording's original: in ``protected`` (see
+    :func:`protected_originals`) or named by a sidecar between ``dp`` and
+    ``final`` now. The mirror never deletes or replaces one."""
+    from ...core import recording_input as ri
+    d = _ident(dp)
+    if protected and (d in protected or _path_key(dp) in protected):
+        return True
+    for folder in dp.parents:
+        raws = ri.read_sidecar(folder).get("raw_paths") or []
+        if d in {_ident(r) for r in raws}:
+            return True
+        if folder == final:
+            break
+    return False
+
+
 def synchronous_final_sweep(scratch: Path, final: Path,
                             inode_to_dst: dict,
                             *,
                             keep_registration: bool = True,
-                            keep_shifted: bool = True) -> tuple[int, int]:
+                            keep_shifted: bool = True,
+                            protected=None) -> tuple[int, int]:
     """Walk scratch and copy every non-skip file that isn't already at
     HDD (or is shorter at HDD than at scratch). Synchronous; no daemon
     thread; no time bound.
@@ -513,6 +562,8 @@ def synchronous_final_sweep(scratch: Path, final: Path,
                 # Remove the short/stale HDD copy before re-copying;
                 # copy_one_dedup doesn't overwrite.
                 if dp.exists():
+                    if is_original(dp, final, protected):
+                        continue
                     try:
                         dp.unlink()
                     except OSError:
@@ -530,7 +581,8 @@ def mirror_sync_pass(scratch: Path, final: Path,
                      *, stability_window_s: float = 1.0,
                      throttle_bytes_per_sec: Optional[int] = None,
                      keep_registration: bool = True,
-                     keep_shifted: bool = True
+                     keep_shifted: bool = True,
+                     protected=None
                      ) -> bool:
     """Walk ``scratch`` once and copy every file that's new or has
     changed since the previous pass to its mirror under ``final``.
@@ -602,6 +654,8 @@ def mirror_sync_pass(scratch: Path, final: Path,
                 # Remove an out-of-date HDD copy before re-copying;
                 # ``copy_one_dedup`` doesn't overwrite.
                 if dp.exists():
+                    if is_original(dp, final, protected):
+                        continue
                     try:
                         dp.unlink()
                     except OSError:

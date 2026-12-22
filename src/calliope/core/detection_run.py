@@ -241,6 +241,9 @@ def archive_recording_post_detection(
         "bytes_freed": 0,
         "compressed_bytes_in": 0,
         "compressed_bytes_out": 0,
+        # Originals left uncompressed because compressing them in place
+        # would lose metadata or series: "name (reason)".
+        "skipped_in_place": [],
     }
 
     def _log(msg: str) -> None:
@@ -308,6 +311,16 @@ def archive_recording_post_detection(
             _log("[archive] originals share a file name, so one compressed "
                  "copy would replace the other; nothing archived or deleted")
             return summary
+        # Check every destination before compressing anything, so a clash
+        # never leaves some originals compressed and others not.
+        clash = [Path(p).name for p in raw_sources
+                 if (dst_root / Path(p).name).exists() and Path(p).exists()
+                 and not os.path.samefile(p, dst_root / Path(p).name)]
+        if clash:
+            _log(f"[archive] {', '.join(clash)}: a different file with the "
+                 f"same name is in the recording folder; not replaced, "
+                 f"nothing archived or deleted")
+            return summary
         if raw_sources:
             for src in raw_sources:
                 src = Path(src)
@@ -318,6 +331,20 @@ def archive_recording_post_detection(
                     compression_ok = False
                     continue
                 dst = dst_root / src.name
+                ok = ri.matches_checked(rec_root, src)
+                if ok is False:
+                    _log(f"[archive] {src.name} changed since the import "
+                         f"checked it; nothing archived or deleted. Import "
+                         f"the recording again.")
+                    compression_ok = False
+                    break
+                why = _pre.series_blocker(src) or (
+                    _pre.in_place_blocker(src) if dst.exists() else "")
+                if why:
+                    _log(f"[archive] {src.name} not compressed: it has {why}, "
+                         f"which compressing it in place would lose")
+                    summary["skipped_in_place"].append(f"{src.name} ({why})")
+                    continue
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 try:
                     in_bytes, out_bytes = _pre.compress_raw_tiff(
@@ -327,6 +354,8 @@ def archive_recording_post_detection(
                     summary["compressed_bytes_in"] += in_bytes
                     summary["compressed_bytes_out"] += out_bytes
                     compressed_dst_for_src[src.resolve()] = dst.resolve()
+                    if ok:
+                        ri.update_checked(rec_root, dst)
                 except Exception as e:
                     _log(
                         f"[archive] compression FAILED for {src.name}: {e}"
@@ -344,7 +373,7 @@ def archive_recording_post_detection(
     # compressed copy. Only an explicit compress_raw=False, or a
     # successful compress, may clear them.
     if (compress_raw and summary["compressed"] == 0
-            and not nothing_to_compress):
+            and not nothing_to_compress and not summary["skipped_in_place"]):
         _log("[archive] WARNING: 0 raws compressed -- keeping shifted "
              "TIFFs and skipping cleanup (check raw paths / sidecar).")
         return summary
@@ -353,8 +382,11 @@ def archive_recording_post_detection(
     if delete_shifted:
         # An original can live in this folder under any name (also one with
         # ``shifted_`` in it), or have just been archived into it.
+        # A copy the import needed (Suite2p would read the original
+        # differently) is kept too.
         originals = {Path(r).name for r in
                      list(raw_paths or []) + _pre.read_raw_paths_sidecar(rec_root)}
+        originals |= set(ri.read_sidecar(rec_root).get("required_copies") or [])
         for p in sorted(rec_root.iterdir()):
             if (
                 p.is_file()
@@ -441,6 +473,7 @@ def archive_recording_post_detection(
             f"shifted_deleted={summary['shifted_deleted']} "
             f"bin_deleted={summary['bin_deleted']} "
             f"external_raw_deleted={summary['external_raw_deleted']} "
+            f"skipped_in_place={len(summary['skipped_in_place'])} "
             f"freed={summary['bytes_freed'] / 1e9:.2f} GB"
         )
     return summary
@@ -865,7 +898,7 @@ def archive_offload(save_folder_str: str, params: dict, *,
         keep_registration=bool(params.get("keep_registration_cache", False)))
     if not bool(params.get("archive_post_detection", True)):
         return {"archived": False}
-    archive_recording_post_detection(
+    return archive_recording_post_detection(
         save_folder.parent,
         raw_paths=raw_paths,
         plane0=(Path(plane0_str) if plane0_str else None),

@@ -15,18 +15,25 @@ All outputs land under `<data_root>/<recording_name>/`. Detection (Tab 3) then r
 | Format | Extensions | Notes |
 |---|---|---|
 | TIFF | `.tif`, `.tiff` | Plain, ImageJ, ScanImage, OME and BigTIFF, compressed or not. One grey value per pixel. |
-| HDF5 | `.h5`, `.hdf5` | One dataset shaped (frames, height, width). If the file has several, name one under Advanced > *HDF5 dataset*. |
+| HDF5 | `.h5`, `.hdf5` | One dataset shaped (frames, height, width). If the file has several, name one under Advanced > *HDF5 dataset*. Axis 0 is always read as time; the log warns when the last axis is the longest, which usually means (height, width, time). |
 | NWB | `.nwb` | The movie stored inside the file, normally under `acquisition`. Movies kept in a separate linked file are not read. |
 
 - One channel of one plane. If the file says it holds more, the log warns: every image would be treated as the next time point, so split the file first.
-- Several files selected together are **one continuous recording**, read in trailing-number order. They must have the same format, frame size and pixel type.
+- Several files selected together are **one continuous recording**, read in trailing-number order. They must have the same format, frame size and pixel type. Every page of a TIFF must have the same size and pixel type as its first page.
 - Values must be whole numbers that fit 16 bits: 0 to 65535 for `uint16`, −32768 to 32767 for everything else. Suite2p would otherwise cut them off or drop the decimals without a message, so the import stops and says so.
 
 ### Negative values and dF/F
 
-Nothing is added to the pixel values. Up to 1.0.x, a recording with negative values had an offset added to make its minimum 0. The offset did not change the shape of any trace, but it was also added to the baseline that dF/F divides by, so dF/F came out too small. **Recordings with negative values therefore give larger dF/F than in 1.0.x.** Recordings without negative values reach Suite2p with exactly the same pixels as before.
+Nothing is added to the pixel values. Up to 1.0.x, a recording with negative values had an offset added to make its minimum 0. The offset did not change the shape of any trace, but neuropil subtraction removed only part of it, so it could raise the baseline that dF/F divides by. **dF/F of a recording with negative values can therefore differ from 1.0.x, usually larger**; how much depends on the baseline and the denominator floor (step 8 of Tab 3). `uint16`, `int16` and 8-bit recordings without negative values reach Suite2p with the same pixels as before.
 
-Suite2p stores `uint16` pixels halved (an odd value loses its last half step). Every trace is halved with its baseline, so dF/F does not change, apart from that rounding.
+What Suite2p stores, by pixel type:
+
+| Pixel type | Stored by Suite2p |
+|---|---|
+| `uint16` | halved (an odd value loses its last half step). Every trace is halved with its baseline, so dF/F does not change, apart from that rounding. |
+| `int16`, 8-bit | unchanged |
+| 32-bit integer TIFF | Suite2p would halve it, so the import reads it from a checked 16-bit copy instead (see Step 1): unchanged |
+| float, other integers | unchanged, once checked to be whole numbers that fit `int16` |
 
 ---
 
@@ -38,8 +45,8 @@ The driver is `import_recording` in `core/preprocessing.py`; one file and severa
 
 ### Run vs Force rerun (Tab 1)
 
-- **Status probe.** Selecting files or typing an identifier checks `<data_root>/<identifier>/`: are `qc.gif` and `mean.npy` there, and can the recording they came from still be found (`recording_input.resolve`)? It reads no movie. If so, **Force rerun** is enabled.
-- **Run** with such outputs loads them and publishes the result without recomputing. Otherwise it imports the selected files.
+- **Status probe.** Selecting files or typing an identifier checks `<data_root>/<identifier>/`: are `qc.gif` and `mean.npy` there, were they made from the files selected now (same paths, same order, and the same HDF5 dataset: the one set under Advanced, or if that is empty the one a fresh import would pick, looked up once per selected file in a worker thread so the window never waits on a large HDF5 file; `recording_input.same_input`), and can those files still be found (`recording_input.resolve`)? It reads no movie. If so, **Force rerun** is enabled.
+- **Run** with such outputs loads them and publishes the result without recomputing. Otherwise it imports the selected files; if the folder holds an import of other files, it asks first.
 - **Force rerun** asks for confirmation, then rewrites every output.
 
 ### Step 1 — Check, and copy only if needed
@@ -49,6 +56,18 @@ Every frame goes through `recording_input.check_frame` (range and whole numbers)
 A copy (`calliope_input_NN_<name>.tif`, one page per frame, same pixel values) is written into the recording folder in two cases:
 - **Copy the original first** is on. Use it when the original is on a network or removable drive.
 - **The TIFF keeps all its frames behind one page header**, which is how ImageJ saves stacks over 4 GB. Suite2p counts pages and would read only the first frame.
+- **The TIFF holds 32-bit integers.** Suite2p halves them; the copy is `int16` (values checked to fit).
+
+A copy replaces only a copy that this folder's earlier import made, recognised by the SHA-256 recorded in the sidecar (`copy_sha`). Any other file with that name stops the import, and every name is checked before anything is written. Copies are written as `.calliope_partial_*` and only take their real name once the whole import has succeeded, so a failed import leaves the earlier one as it was. A copy made because Suite2p cannot read the original as it is (`required_copies`) is never deleted by the archive or batch clean-up, and detection stops, asking for a new import, if it is missing.
+
+The sidecar also records the size, modification time, file identity and creation time of every file the import read (`checked`, `recording_input.stat_of`), so a file swapped in under the same name is noticed even with the same size and time stamp. The originals are stamped before anything is read and compared after the last read, so a file changed during the import stops it. Copies are recorded by name, so the stamps stay valid when the batch mirror moves the folder (it stamps the moved copies again, `recording_input.restamp_copies`). Detection also stops if it would read a file the import never stamped, for example an original once its copy is gone.
+
+**Known limits.**
+- A file edited in place that keeps its size and time stamp is not noticed.
+- Imports made by earlier development builds, without `checked` or `required_copies` in the sidecar, are not checked. Import them again to get the checks. 1.0.x folders are read as before.
+- A re-import replaces the earlier copies one at a time just before writing the new sidecar. If a replacement fails part-way (for example, a copy is open in another program on Windows), the earlier import is lost: import again. Detection still refuses the mixed folder, because the old stamps no longer match.
+- On Linux, which has no file creation time, the stamp uses the inode change time instead. That time also changes on chmod, rename or a new hard link, so an untouched file can read as changed there: import the recording again.
+- A crash can leave `.calliope_partial_*` files. They are never read as input and are removed by the next import into that folder. If one of them has changed since, detection stops and asks for the recording to be imported again, and Tab 1 does not reuse that import.
 
 ### Step 2 — Mean image
 

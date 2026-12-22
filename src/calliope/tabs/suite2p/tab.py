@@ -1506,8 +1506,10 @@ class Suite2pTab(ctk.CTkFrame):
         except Exception as e:
             self._append_log(f"[GUI] plane0 publish error: {e}")
 
-    def _on_archive_done(self, _payload) -> None:
+    def _on_archive_done(self, payload) -> None:
         self._append_log("[GUI] archive complete.")
+        for s in (payload or {}).get("skipped_in_place") or []:
+            self._append_log(f"[GUI] not compressed (kept as it is): {s}")
         plane0 = self._final_plane0
         if plane0 is not None:
             self._finish_detection(plane0)

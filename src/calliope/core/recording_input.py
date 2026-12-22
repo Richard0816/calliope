@@ -31,6 +31,7 @@ RECORDING_EXTS = TIFF_EXTS | H5_EXTS
 RAW_PATHS_SIDECAR = "_calliope_raw_paths.json"
 #: Prefix of a plain copy of an original, kept in the recording folder.
 COPY_PREFIX = "calliope_input_"
+PARTIAL_PREFIX = ".calliope_partial_"   # an import copy until the import succeeds
 
 
 def format_of(path) -> str:
@@ -132,9 +133,136 @@ def open_movie(path, h5_key: str = ""):
         if len(page.shape) != 2:
             raise ValueError(f"{path.name}: frames are {page.shape}, expected "
                              f"one grey value per pixel (height, width).")
+
+        def frames():
+            for i, p in enumerate(tf.pages):
+                fr = p.asarray()
+                if fr.shape != page.shape or fr.dtype != page.dtype:
+                    raise ValueError(
+                        f"{path.name}: page {i + 1} is {fr.shape} {fr.dtype}, "
+                        f"page 1 is {page.shape} {page.dtype}. All frames "
+                        f"must have the same size and pixel type.")
+                yield fr
+        # Suite2p halves int32 TIFF values (io/tiff.py), so int32 is read
+        # from a checked int16 copy instead.
         yield Movie(len(tf.pages), tuple(page.shape), np.dtype(page.dtype),
-                    (p.asarray() for p in tf.pages),
+                    frames(), readable=np.dtype(page.dtype).kind != "i"
+                    or np.dtype(page.dtype).itemsize <= 2,
                     compressed=int(page.compression) != 1)
+
+
+def h5_axis_warning(shape, path) -> str:
+    """A warning when an HDF5 movie looks like (height, width, time): its
+    last axis is the longest. CalLIOPE always reads axis 0 as time. NWB
+    stores time first by definition, so it is not checked."""
+    if Path(path).suffix.lower() == ".nwb" or shape[2] <= max(shape[:2]):
+        return ""
+    return (f"WARNING: {Path(path).name} is {tuple(shape)} and is read as "
+            f"{shape[0]} frames of {shape[1]}x{shape[2]} pixels. If time is "
+            f"the last axis, save the movie as (frames, height, width) and "
+            f"import it again.")
+
+
+def stat_of(path) -> list:
+    """Size, modification time, file identity (device, inode / file index)
+    and creation time: a file swapped in under the same name, even with
+    the same size and time stamp, gives a different value."""
+    st = Path(path).stat()
+    born = getattr(st, "st_birthtime_ns", None) or st.st_ctime_ns
+    return [st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino, born]
+
+
+def ckey(folder, path) -> str:
+    """Sidecar ``checked`` key: the bare name for a file in the recording
+    folder (so it stays valid when the folder moves), else the full path."""
+    p = Path(path).resolve()
+    return p.name if p.parent == Path(folder).resolve() else str(p)
+
+
+def _ckey_path(folder, key) -> Path:
+    return Path(key) if Path(key).is_absolute() else Path(folder) / key
+
+
+def matches_checked(folder, path):
+    """True / False when ``path`` has a ``checked`` stamp that matches /
+    differs; None when the import recorded none for it."""
+    st = (read_sidecar(folder).get("checked") or {}).get(ckey(folder, path))
+    if st is None:
+        return None
+    try:
+        return stat_of(path) == st
+    except OSError:
+        return False
+
+
+def changed_since_import(folder) -> list:
+    """Names of files that are not as the import in ``folder`` checked them
+    (sidecar ``checked``): a stamped file that changed, or a file
+    :func:`resolve` would read that the import never stamped (e.g. the
+    original, once a copy has gone). Imports without ``checked`` (earlier
+    builds, 1.0.x) are not checked."""
+    checked = read_sidecar(folder).get("checked")
+    if not checked:
+        return []
+    out = []
+    for key, st in checked.items():
+        try:
+            if stat_of(_ckey_path(folder, key)) != st:
+                out.append(Path(key).name)
+        except OSError:
+            pass
+    try:
+        files = resolve(folder).files
+    except (OSError, ValueError):
+        files = []
+    out += [f.name for f in files
+            if ckey(folder, f) not in checked and f.name not in out]
+    return out
+
+
+def _write_checked(folder, side) -> None:
+    (Path(folder) / RAW_PATHS_SIDECAR).write_text(json.dumps(side, indent=2))
+
+
+def update_checked(folder, path) -> None:
+    """Stamp ``path`` as checked after CalLIOPE itself wrote it losslessly
+    from a file that matched its own stamp (verified compression)."""
+    side = read_sidecar(folder)
+    if "checked" in side:
+        side["checked"][ckey(folder, path)] = stat_of(path)
+        _write_checked(folder, side)
+
+
+def restamp_copies(folder) -> None:
+    """After the batch mirror moved a recording folder (byte-for-byte
+    copies keep size and modification time), stamp the moved files that
+    are recorded by name with their new identity."""
+    side = read_sidecar(folder)
+    for key, st in (side.get("checked") or {}).items():
+        p = _ckey_path(folder, key)
+        if not Path(key).is_absolute() and p.is_file() and stat_of(p)[:2] == st[:2]:
+            side["checked"][key] = stat_of(p)
+    if side.get("checked"):
+        _write_checked(folder, side)
+
+
+def same_input(folder, srcs, h5_key: str = "", auto_h5_key=None) -> bool:
+    """True when the import in ``folder`` was made from ``srcs`` in this
+    order (and, if given, from the HDF5 dataset ``h5_key``), and none of
+    the files it checked has changed since. ``auto_h5_key`` is the dataset
+    a fresh import would pick, if the caller already looked it up."""
+    side = read_sidecar(folder)
+    raws = [Path(r) for r in side.get("raw_paths") or []]
+    if raws != [Path(s).resolve() for s in srcs] or changed_since_import(folder):
+        return False
+    if not side.get("h5_key"):
+        return not h5_key
+    if not h5_key:              # what a fresh import would pick
+        try:
+            h5_key = auto_h5_key or find_h5_key(raws[0])
+        except (OSError, ValueError):
+            return False
+    return h5_key.strip("/") == side["h5_key"]
 
 
 def stored_dtype(dtype) -> np.dtype:
@@ -229,7 +357,8 @@ def _tiffs(folder) -> list:
     if not folder.is_dir():
         return []
     return natsorted((p for p in folder.iterdir()
-                      if p.is_file() and p.suffix.lower() in TIFF_EXTS), key=str)
+                      if p.is_file() and p.suffix.lower() in TIFF_EXTS
+                      and not p.name.startswith(PARTIAL_PREFIX)), key=str)
 
 
 def resolve(folder) -> RecordingInput:
@@ -252,8 +381,14 @@ def resolve(folder) -> RecordingInput:
             raise FileNotFoundError(f"No recording found in {folder}.")
         return RecordingInput(tiffs)
     copies = side.get("copies") or [None] * len(raws)
+    needed = set(side.get("required_copies") or [])
     files, missing = [], []
     for raw, copy in zip(raws, copies):
+        if copy in needed and not (folder / copy).is_file():
+            # Suite2p would read the original differently (int32 halved).
+            raise FileNotFoundError(
+                f"{copy}, the 16-bit copy the import made of {raw.name}, is "
+                f"missing. Import the recording again in Tab 1.")
         for c in ([folder / copy] if copy else []) + [raw, folder / raw.name]:
             if c.is_file():
                 files.append(c)

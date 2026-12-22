@@ -2860,6 +2860,10 @@ class BatchTab(ctk.CTkFrame):
         synced_evt = threading.Event()
         seen: dict[Path, tuple[int, float]] = {}
         inode_to_dst: dict[tuple[int, int], str] = {}
+        # Originals named by final_rec's sidecars before scratch can
+        # replace them; the mirror and final sweep never touch these.
+        from .logic import protected_originals
+        protected = protected_originals(final_rec)
         # Persist final_rec.mkdir up front so the mirror doesn't
         # race the first file's parent creation.
         final_rec.mkdir(parents=True, exist_ok=True)
@@ -2898,7 +2902,8 @@ class BatchTab(ctk.CTkFrame):
                         scratch_rec, final_rec, seen, inode_to_dst,
                         throttle_bytes_per_sec=current_throttle,
                         keep_registration=self.keep_registration_var.get(),
-                        keep_shifted=self.keep_shifted_var.get())
+                        keep_shifted=self.keep_shifted_var.get(),
+                        protected=protected)
                 except Exception as e:
                     _emit(f"  [batch] [{ident}] mirror: pass failed: "
                           f"{e} -- continuing")
@@ -2922,7 +2927,8 @@ class BatchTab(ctk.CTkFrame):
                     stability_window_s=0.0,
                     throttle_bytes_per_sec=_resolve_throttle(),
                     keep_registration=self.keep_registration_var.get(),
-                    keep_shifted=self.keep_shifted_var.get())
+                    keep_shifted=self.keep_shifted_var.get(),
+                    protected=protected)
             except Exception as e:
                 _emit(f"  [batch] [{ident}] mirror: final pass "
                       f"failed: {e}")
@@ -2940,6 +2946,7 @@ class BatchTab(ctk.CTkFrame):
             "synced": synced_evt,
             "seen": seen,
             "inode_to_dst": inode_to_dst,
+            "protected": protected,
         }
         t.start()
         self._batch_finalize_threads.append(t)
@@ -3032,7 +3039,15 @@ class BatchTab(ctk.CTkFrame):
             n_swept, bytes_swept = synchronous_final_sweep(
                 scratch_rec, final_rec, worker["inode_to_dst"],
                 keep_registration=self.keep_registration_var.get(),
-                keep_shifted=self.keep_shifted_var.get())
+                keep_shifted=self.keep_shifted_var.get(),
+                protected=worker.get("protected"))
+            # Moved copies get a new file identity: stamp them again so
+            # detection still accepts them (recording_input.restamp_copies).
+            try:
+                from ...core.recording_input import restamp_copies
+                restamp_copies(final_rec)
+            except OSError as e:
+                _emit(f"  [batch] [{ident}] could not restamp copies: {e}")
             sweep_msg = ""
             if n_swept > 0:
                 sweep_msg = (f" (sync sweep recovered {n_swept} file"
@@ -3069,6 +3084,10 @@ class BatchTab(ctk.CTkFrame):
                         archive_msg = (
                             f" (archived {n_comp} raw TIFF"
                             f"{'' if n_comp == 1 else 's'} compressed)")
+                    skipped = summary.get("skipped_in_place") or []
+                    if skipped:
+                        archive_msg += (" (not compressed, kept as they are: "
+                                        + "; ".join(skipped) + ")")
                 except Exception as e:  # never let archive abort finalize
                     _emit(f"  [batch] [{ident}] raw archive failed: {e}")
 

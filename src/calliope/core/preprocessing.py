@@ -200,10 +200,32 @@ def _qc_finish(qc: Optional[np.ndarray], frames_seen: int, step: int,
 # Suffix used for the in-progress compressed TIFF before the atomic
 # rename. Easy to spot + clean up if a run was killed mid-write.
 _COMPRESS_TMP_SUFFIX = ".compressing"
+_PARTIAL_PREFIX = ri.PARTIAL_PREFIX
 
 def read_raw_paths_sidecar(out_dir: Path) -> list[Path]:
     """Return the recording's raw source paths, or an empty list if missing."""
     return [Path(p) for p in ri.read_sidecar(out_dir).get("raw_paths") or []]
+
+
+def series_blocker(path) -> str:
+    """"more than one image series" when :func:`compress_raw_tiff`, which
+    keeps only the first series, would lose frames; else ""."""
+    with tifffile.TiffFile(str(path)) as tf:
+        return "more than one image series" if len(tf.series) > 1 else ""
+
+
+def in_place_blocker(path) -> str:
+    """Why a TIFF must not be compressed in place, or "" if it may.
+    :func:`compress_raw_tiff` keeps only the first series' pixels: ImageJ,
+    OME and ScanImage metadata, and any further series, would be lost."""
+    if series_blocker(path):
+        return series_blocker(path)
+    with tifffile.TiffFile(str(path)) as tf:
+        for kind in ("imagej", "ome", "scanimage"):
+            if getattr(tf, f"is_{kind}"):
+                return {"imagej": "ImageJ", "ome": "OME",
+                        "scanimage": "ScanImage"}[kind] + " metadata"
+    return ""
 
 
 def compress_raw_tiff(
@@ -545,7 +567,8 @@ def make_qc_gif(
 
 def _copy_in(src: Path, dst: Path, h5_key: str, as_is: bool) -> None:
     """Copy ``src`` to ``dst``: byte for byte, or (``as_is=False``) frame by
-    frame into a TIFF with one page per frame. A killed copy never leaves a
+    frame into a TIFF with one page per frame, as uint16 / int16
+    (:func:`recording_input.check_frame`). A killed copy never leaves a
     file called ``dst``."""
     tmp = dst.with_name(dst.name + ".tmp")
     if as_is:
@@ -554,7 +577,7 @@ def _copy_in(src: Path, dst: Path, h5_key: str, as_is: bool) -> None:
         with ri.open_movie(src, h5_key) as m, \
                 tifffile.TiffWriter(str(tmp), bigtiff=True) as tw:
             for fr in m.frames:
-                tw.write(fr.astype(fr.dtype.newbyteorder("=")),
+                tw.write(ri.check_frame(fr, src.name),
                          contiguous=True, photometric="minisblack")
     os.replace(tmp, dst)
 
@@ -589,6 +612,9 @@ def import_recording(
     for s in srcs:
         if not s.is_file():
             raise FileNotFoundError(s)
+    # Stamped before anything is read, compared after the last read: a file
+    # swapped during the import is never recorded as checked.
+    stamps = {s: ri.stat_of(s) for s in srcs}
     fmt = ri.format_of(srcs[0])
     if any(ri.format_of(s) != fmt for s in srcs):
         raise ValueError("The files of one recording must all have the same "
@@ -605,6 +631,10 @@ def import_recording(
                           m.dtype.newbyteorder("="), m.readable))
         log(f"[import] {s.name}: {m.n_frames} frames, "
             f"{m.shape_yx[0]}x{m.shape_yx[1]}, {m.dtype}")
+        if fmt == "h5":
+            warn = ri.h5_axis_warning((m.n_frames, *m.shape_yx), s)
+            if warn:
+                log(f"[import] {warn}")
     if len({h[1:3] for h in heads}) > 1:
         raise ValueError("The files of one recording must have the same frame "
                          "size and pixel type: " + "; ".join(
@@ -617,19 +647,60 @@ def import_recording(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # ---- Copies (asked for, or needed because Suite2p can't read it) ----
-    files, copies = [], []
-    for i, (s, h) in enumerate(zip(srcs, heads)):
-        if h[3] and not copy_input:
+    # Only a copy this folder's earlier import made (same SHA-256) may be
+    # replaced. Every destination is checked before anything is written,
+    # and copies are written under a temporary name and only take their
+    # real name once the whole import has succeeded.
+    old_sha = ri.read_sidecar(out_dir).get("copy_sha") or {}
+    dsts = [None if h[3] and not copy_input
+            else out_dir / f"{ri.COPY_PREFIX}{i:02d}_{s.name}"
+            for i, (s, h) in enumerate(zip(srcs, heads))]
+    for dst in dsts:
+        if dst is not None and dst.exists() and (
+                dst in srcs or old_sha.get(dst.name) != _sha256(dst)):
+            raise FileExistsError(
+                f"{dst} exists and was not made by an earlier import of this "
+                f"recording, so it is not replaced. Move it, or import into "
+                f"another output folder.")
+    for old in out_dir.glob(f"{_PARTIAL_PREFIX}*"):     # left by a crash
+        old.unlink(missing_ok=True)
+    files, copies, copy_sha, staged = [], [], {}, []
+    try:
+        return _import_rest(srcs, heads, dsts, files, copies, copy_sha,
+                            staged, out_dir, fmt, h5_key, total, qc_params,
+                            log, stamps)
+    finally:
+        for tmp, _ in staged:
+            tmp.unlink(missing_ok=True)
+
+
+def _sha256(path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 24), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def _import_rest(srcs, heads, dsts, files, copies, copy_sha, staged,
+                 out_dir, fmt, h5_key, total, qc_params, log, stamps):
+    for s, h, dst in zip(srcs, heads, dsts):
+        if dst is None:
             files.append(s)
             copies.append(None)
             continue
-        dst = out_dir / f"{ri.COPY_PREFIX}{i:02d}_{s.name}"
         log(f"[import] copying {s.name}" + (
-            "" if h[3] else " (all frames share one page header, which "
-            "Suite2p cannot read; the copy has one page per frame)"))
-        _copy_in(s, dst, h5_key, as_is=h[3])
-        files.append(dst)
+            "" if h[3] else " (Suite2p cannot read it as it is: all frames "
+            "share one page header, or the pixels are 32-bit integers, which "
+            "it halves; the copy has one 16-bit page per frame)"))
+        tmp = out_dir / f"{_PARTIAL_PREFIX}{dst.name}"
+        staged.append((tmp, dst))
+        _copy_in(s, tmp, h5_key, as_is=h[3])
+        files.append(tmp)
         copies.append(dst.name)
+        copy_sha[dst.name] = _sha256(tmp)
+        stamps[tmp] = ri.stat_of(tmp)
 
     # ---- One pass: range check, mean, QC block means ----
     qc_kwargs = dict(qc_params or {})
@@ -653,6 +724,10 @@ def import_recording(
     if qc.seen != total:
         raise ValueError(f"Read {qc.seen} frames, expected {total}; did the "
                          f"file change during the import?")
+    moved = [p.name for p, st in stamps.items() if ri.stat_of(p) != st]
+    if moved:
+        raise ValueError(f"{', '.join(moved)} changed during the import; "
+                         f"import the recording again.")
     log(f"[import] {total} frames, values {lo} to {hi} (not changed)")
 
     mean_path = out_dir / "mean.npy"
@@ -664,11 +739,21 @@ def import_recording(
     make_qc_gif(movie, gif_path, downsample_t=1, **qc_kwargs)
 
     # Last, so a failed import never leaves a folder that claims to be one.
-    extra = {"format": fmt, "n_frames": total}
+    for tmp, dst in staged:
+        os.replace(tmp, dst)
+    files = [dict((t, d) for t, d in staged).get(f, f) for f in files]
+    staged.clear()
+    checked = {ri.ckey(out_dir, s): stamps[s] for s in srcs}
+    checked.update({ri.ckey(out_dir, d): ri.stat_of(d) for d in files
+                    if Path(d).parent == out_dir.resolve()})
+    extra = {"format": fmt, "n_frames": total, "checked": checked}
     if h5_key:
         extra["h5_key"] = h5_key
     if any(copies):
         extra["copies"] = copies
+        extra["copy_sha"] = copy_sha
+        extra["required_copies"] = [c for c, h in zip(copies, heads)
+                                    if c and not h[3]]
     ri.write_sidecar(out_dir, srcs, **extra)
     log(f"Done. Output -> {out_dir}")
     return PreprocessResult(

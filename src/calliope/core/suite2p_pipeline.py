@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import json
 import os
 import shutil
 import time
@@ -1139,6 +1140,13 @@ def _get_or_create_shared_registration(config: 'Suite2pPipelineConfig',
     Subsequent detection passes get the binary via ``_link_or_copy``
     -- one hardlink per pass folder, no copies.
     """
+    from . import recording_input
+    changed = recording_input.changed_since_import(config.tiff_folder)
+    if changed:
+        raise ValueError(
+            f"{', '.join(changed)} changed since the import checked it, or "
+            f"was not checked by it. Import the recording again in Tab 1 "
+            f"before running detection.")
     save_root = Path(config.save_folder)
     shared_dir = save_root / '_shared_reg'
     shared_plane0 = shared_dir / 'suite2p' / 'plane0'
@@ -1146,7 +1154,22 @@ def _get_or_create_shared_registration(config: 'Suite2pPipelineConfig',
     # The legacy ops.npy is still written by suite2p when
     # settings.io.save_ops_orig=True (the default), so we still gate
     # on its presence as the "registration ran to completion" marker.
-    if (shared_plane0 / 'data.bin').exists() and (shared_plane0 / 'ops.npy').exists():
+    # The import that was registered (its sidecar), so a cache made from an
+    # earlier import into the same folder is never reused.
+    from . import recording_input
+    marker = shared_dir / 'calliope_input.json'
+    try:
+        # Also the size and modification time of every file read, so new
+        # pixels at the same path (or in a 1.0.x folder) are noticed.
+        stamp = [[str(p), *recording_input.stat_of(p)]
+                 for p in recording_input.resolve(config.tiff_folder).files]
+    except (OSError, ValueError):
+        stamp = None                      # registration below reports it
+    this_input = json.dumps({"sidecar": recording_input.read_sidecar(
+        config.tiff_folder), "files": stamp}, sort_keys=True)
+    if ((shared_plane0 / 'data.bin').exists()
+            and (shared_plane0 / 'ops.npy').exists()
+            and marker.is_file() and marker.read_text() == this_input):
         if config.verbose:
             print(f"  > reusing shared registration at {shared_plane0}")
         return shared_plane0
@@ -1168,7 +1191,6 @@ def _get_or_create_shared_registration(config: 'Suite2pPipelineConfig',
 
     # Read exactly the recording's own files, in import order: the originals,
     # or the shifted TIFFs of a 1.0.x folder (see recording_input.resolve).
-    from . import recording_input
     source = recording_input.resolve(config.tiff_folder)
     if config.verbose:
         print('  > reading ' + ', '.join(str(p) for p in source.files))
@@ -1195,7 +1217,8 @@ def _get_or_create_shared_registration(config: 'Suite2pPipelineConfig',
             f"suite2p read {got} frames but the import counted "
             f"{source.n_frames}. The file changed, or suite2p cannot read "
             f"this layout; import the recording again in Tab 1 with 'Copy "
-            f"the original' on.")
+            f"the original first' on.")
+    marker.write_text(this_input)
     return shared_plane0
 
 

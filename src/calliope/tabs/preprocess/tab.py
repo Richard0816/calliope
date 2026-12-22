@@ -90,6 +90,36 @@ from ...gui_common import (
 )
 
 
+
+# The HDF5 dataset a fresh import would pick, per (file, size, time):
+# looked up once per selection in a worker thread so a large or slow file
+# never freezes the Tk thread. "" when it cannot be picked.
+_PENDING = object()
+_H5_AUTO: dict = {}
+
+
+def _auto_h5_key(path: Path):
+    import threading
+    from ...core import recording_input as ri
+    try:
+        k = (str(path), *ri.stat_of(path)[:2])
+    except OSError:
+        return ""
+    if k not in _H5_AUTO:
+        _H5_AUTO[k] = _PENDING
+
+        def look():
+            try:
+                _H5_AUTO[k] = ri.find_h5_key(path)
+            except Exception:
+                _H5_AUTO[k] = ""
+        threading.Thread(target=look, daemon=True).start()
+    return _H5_AUTO[k]
+
+
+def _h5_lookups_pending() -> bool:
+    return any(v is _PENDING for v in list(_H5_AUTO.values()))
+
 class PreprocessTab(ctk.CTkFrame):
     """Tab 1: pick a recording, import it and make its QC files.
 
@@ -453,12 +483,24 @@ class PreprocessTab(ctk.CTkFrame):
             return None
         return Path(data_root) / self._resolved_identifier(names)
 
-    @staticmethod
-    def _probe_existing(out_dir: Optional[Path]) -> Optional[PreprocessResult]:
-        """Cheap check for reusable outputs in ``out_dir``: QC files present
-        and the recording they came from still found. Reads no movie, so it
-        is safe on every listbox click / identifier keystroke."""
+    def _probe_existing(self, out_dir: Optional[Path]) -> Optional[PreprocessResult]:
+        """Cheap check for reusable outputs in ``out_dir``: QC files present,
+        made from the files selected now (same paths, order and HDF5
+        dataset), and the recording they came from still found. Reads no
+        movie, so it is safe on every listbox click / identifier
+        keystroke."""
         if out_dir is None:
+            return None
+        from ...core.recording_input import same_input, read_sidecar
+        srcs = [Path(self.dir_var.get().strip()) / n
+                for n in self._selected_tiff_names()]
+        key = str(self._params.get("h5_key") or "")
+        auto = None
+        if not key and srcs and read_sidecar(out_dir).get("h5_key"):
+            auto = _auto_h5_key(srcs[0])     # looked up off the Tk thread
+            if auto is _PENDING or auto == "":   # pending, or cannot pick
+                return None
+        if not same_input(out_dir, srcs, key, auto or None):
             return None
         res = preprocessing.load_existing_preprocess(out_dir)
         if res is None:
@@ -472,7 +514,12 @@ class PreprocessTab(ctk.CTkFrame):
 
     def _update_existing_status(self) -> None:
         out_dir = self._existing_out_dir()
-        if self._probe_existing(out_dir) is not None:
+        res = self._probe_existing(out_dir)
+        if res is None and _h5_lookups_pending():
+            self.status_var.set("Checking the HDF5 file...")
+            self.after(200, self._update_existing_status)
+            return
+        if res is not None:
             self.rerun_btn.configure(state="normal")
             self.status_var.set(
                 f"Existing outputs at {out_dir} - Run will load them; "
@@ -531,6 +578,14 @@ class PreprocessTab(ctk.CTkFrame):
                 self._append_log(
                     f"--- Loading existing outputs from {out_dir} ---")
                 self._on_done(existing)
+                return
+            if (out_dir is not None and
+                    preprocessing.load_existing_preprocess(out_dir) is not None
+                    and not messagebox.askyesno(
+                        "Different recording",
+                        f"{out_dir} holds an import of other files, or of "
+                        f"another HDF5 dataset. Import the selected files "
+                        f"and replace it?")):
                 return
 
         self._set_busy()
